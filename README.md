@@ -1,6 +1,6 @@
 # personal-agent-pi
 
-This local experiment tests whether Pi Durable can recover a synthetic request after the application runner disappears. The runner talks over HTTP to a separate storage process. Only that process owns the database. This is not a deployed Cloudflare Durable Object or a private, user-authenticated assistant. Keep it on an isolated network and use synthetic inputs only.
+This experiment tests whether Pi Durable can recover a synthetic request after the application runner disappears. The runner talks to a separate storage service. Only that service owns the database. Keep the application isolated and use synthetic inputs only. There is no browser sign-in or production deployment.
 
 ## Run the checks
 
@@ -14,6 +14,6 @@ docker build -t pi-local .
 sh test/docker.sh
 ```
 
-The Docker check needs OpenSSL and access to a local Docker daemon. It generates temporary credentials, starts both containers on an internal network with no published ports, submits one request, then forcibly replaces both containers. Only the storage volume survives replacement. The check reads the original submission and retries it with the same key, then removes its containers, network and volume.
+The Docker check needs OpenSSL and access to a local Docker daemon. It generates temporary credentials and starts two containers sharing only a loopback network, without published ports. It submits one request, forcibly replaces both containers, reads the original submission and retries it with the same key. Only the storage volume survives replacement. The check removes its containers and volume on exit.
 
-See [the storage contract](docs/storage.md) for manual API commands, the protocol, fault cases, limits and local measurements.
+See [the storage contract](docs/storage.md) for manual API commands, fault cases and limits, and [the Cloudflare integration](docs/cloudflare.md) for the single-image layout, credentials and private verification gates.

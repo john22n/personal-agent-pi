@@ -11,11 +11,8 @@ remove_containers() {
 }
 
 runner= store= volume=
-name=pi-check-$(openssl rand -hex 16)
-network=$(docker network create --internal "$name")
 trap 'remove_containers
-      if [ -n "$volume" ]; then docker volume rm "$volume" >/dev/null; fi
-      docker network rm "$network" >/dev/null' EXIT
+      if [ -n "$volume" ]; then docker volume rm "$volume" >/dev/null; fi' EXIT
 trap 'exit 1' HUP INT TERM
 volume=$(docker volume create)
 
@@ -30,13 +27,11 @@ ready() {
 }
 
 start() {
-  store=$(docker create --network "$network" --network-alias store \
-    -e HOST=0.0.0.0 -e STORAGE_TOKEN -e DB_PATH=/data/pi.sqlite \
+  store=$(docker create --network none -e STORAGE_TOKEN -e DB_PATH=/data/pi.sqlite \
     -v "$volume:/data" pi-local node src/storage.ts)
   docker start "$store" >/dev/null
   ready "$store" 8787/v1/storage
-  runner=$(docker create --network "$network" \
-    -e HOST=0.0.0.0 -e STORAGE_TOKEN -e API_TOKEN -e STORAGE_URL=http://store:8787 pi-local)
+  runner=$(docker create --network "container:$store" -e STORAGE_TOKEN -e API_TOKEN pi-local)
   docker start "$runner" >/dev/null
   ready "$runner" 3000/requests/demo-1
 }

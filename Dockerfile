@@ -7,4 +7,5 @@ RUN test "$(node -p process.versions.node)" = "$(cat .node-version)" \
     && npm ci --omit=dev --ignore-scripts --no-audit --no-fund \
     && npm cache clean --force
 COPY src/*.ts ./src/
+COPY public/ ./public/
 CMD ["node", "src/runner.ts"]
