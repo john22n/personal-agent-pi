@@ -1,0 +1,158 @@
+import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
+import { StorageRequestError, type Seq, type Storage, type StorageWrite } from '@earendil-works/pi-durable';
+import { SqliteStorage, type SqliteDatabase, type SqliteExecutor } from '@earendil-works/pi-durable/storage/sqlite';
+import { createHash } from 'node:crypto';
+import { HttpError } from './http-error.ts';
+
+export const requestLimit = 1024 * 1024;
+
+const reads = new Set<keyof Storage>([
+  'conversation',
+  'scanConversations',
+  'entry',
+  'scanEntries',
+  'findLatestHeadMarker',
+  'task',
+  'scanTasks',
+  'submission',
+  'scanSubmissions',
+  'submissionByRequest',
+  'document',
+  'scanDocuments',
+  'findDocument',
+]);
+
+export async function openProtocol(db: SqliteDatabase) {
+  await db.exec(`CREATE TABLE IF NOT EXISTS receipts_v1 (
+    id TEXT PRIMARY KEY, digest TEXT NOT NULL, result TEXT NOT NULL)`);
+  await db.exec('CREATE TABLE IF NOT EXISTS synthetic_effects (submission_id INTEGER PRIMARY KEY)');
+  await db.exec(`CREATE TABLE IF NOT EXISTS owner_v1 (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1), fence TEXT NOT NULL, minted INTEGER NOT NULL)`);
+  // Join Pi's transaction to the receipt transaction. Only the serialized commit below
+  // can enter this scope. Pi's internal callback merely buffers provisional seqs.
+  let active: SqliteExecutor | undefined;
+  const store = await SqliteStorage.open({
+    exec: db.exec.bind(db),
+    run: db.run.bind(db),
+    runCounted: db.runCounted.bind(db),
+    get: db.get.bind(db),
+    all: db.all.bind(db),
+    close: db.close.bind(db),
+    transaction: (work) => (active ? work(active) : db.transaction(work)),
+  });
+  let tail = Promise.resolve();
+  return {
+    async handle(request: Record<string, unknown>) {
+      const { method, args, fence, batchId } = request ?? {};
+      if (!Array.isArray(args)) throw new HttpError(400);
+      // Keep multi-statement reads on one coherent state, even during concurrent HTTP calls.
+      const result = tail.then(async () => {
+        if (method === 'claim') {
+          const owner = crypto.randomUUID();
+          await db.run(`INSERT INTO owner_v1 VALUES (1, ?, 0)
+            ON CONFLICT(singleton) DO UPDATE SET fence = excluded.fence`, owner);
+          return { value: owner };
+        }
+        const owner = await db.get<{ fence: string; minted: number }>('SELECT fence, minted FROM owner_v1');
+        if (!owner || fence !== owner.fence) throw new HttpError(409);
+        if (method === 'mintId') {
+          // Pi advances its durable ID floor on commit. A live runner can also hold
+          // IDs minted but not yet committed when the object is evicted.
+          let value;
+          try {
+            value = Math.max(await store.mintId(), owner.minted + 1);
+            if (!Number.isSafeInteger(value)) throw new Error('ID space is exhausted');
+          } catch (error) {
+            return { failure: String(error) };
+          }
+          await db.run('UPDATE owner_v1 SET minted = ?', value);
+          return { value };
+        }
+        if (method === 'commit') {
+          if (typeof batchId !== 'string' || !/^[a-f0-9-]{36}$/.test(batchId)) throw new HttpError(400);
+          const batches: StorageWrite[][] = args[0];
+          if (
+            !Array.isArray(batches) ||
+            !batches.every((batch) => Array.isArray(batch) && batch.length)
+          ) {
+            throw new HttpError(400);
+          }
+          if (batches.length > 128 || batches.reduce((n, batch) => n + batch.length, 0) > 1024) {
+            throw new HttpError(413);
+          }
+          const digest = createHash('sha256').update(JSON.stringify(args)).digest('hex');
+          return db.transaction(async (tx) => {
+            const prior = await tx.get<{ digest: string; result: string }>(
+              'SELECT digest, result FROM receipts_v1 WHERE id = ?',
+              batchId,
+            );
+            if (prior) {
+              if (prior.digest !== digest) throw new HttpError(409);
+              return { value: JSON.parse(prior.result) };
+            }
+            const seqs: Seq[] = [];
+            active = tx;
+            try {
+              const result = await store.commit(batches, (_, seq) => seqs.push(seq), context);
+              // Only the durable prefix can produce effects. The same fence and transaction
+              // cover Pi completion, the synthetic sink and the replay receipt.
+              for (const batch of batches.slice(0, result.stored)) {
+                for (const write of batch) {
+                  if (write.type === 'submission' && write.value.type === 'input' && write.value.status === 'done') {
+                    await tx.run('INSERT INTO synthetic_effects VALUES (?) ON CONFLICT DO NOTHING', write.value.id);
+                  }
+                }
+              }
+              const value = {
+                batchId,
+                seqs,
+                stored: result.stored,
+                kind: result.kind,
+                refused: result.kind === 'refused' ? (result.refused as Error).message : undefined,
+              };
+              await tx.run(
+                'INSERT INTO receipts_v1 VALUES (?, ?, ?)',
+                batchId,
+                digest,
+                JSON.stringify(value),
+              );
+              return { value };
+            } finally {
+              active = undefined;
+            }
+          });
+        }
+        if (typeof method !== 'string' || !reads.has(method as keyof Storage)) throw new HttpError(400);
+        if (
+          method.startsWith('scan') &&
+          (!Number.isSafeInteger(args[1]) || args[1] < 1 || args[1] > 1024)
+        ) {
+          return { invalid: 'Scan limit must be an integer from 1 to 1024' };
+        }
+        try {
+          const positional = args.map((value) => value ?? undefined);
+          return {
+            value: await Reflect.apply(Reflect.get(store, method), store, [...positional, context]),
+          };
+        } catch (error) {
+          if (error instanceof StorageRequestError) return { invalid: error.message };
+          throw error;
+        }
+      });
+      tail = result.then(
+        () => {},
+        () => {},
+      );
+      return result;
+    },
+    async effectCount() {
+      await tail;
+      const row = await db.get<{ count: number }>('SELECT count(*) AS count FROM synthetic_effects');
+      return row!.count;
+    },
+    async close() {
+      await tail;
+      await store.close(context);
+    },
+  };
+}

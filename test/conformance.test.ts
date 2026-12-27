@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createStorageConformance } from '@earendil-works/pi-durable/testing';
-import { startStorage } from '../src/storage.ts';
+import { startStorage } from './backend.ts';
 import { connect } from '../src/remote.ts';
 
 const suite = createStorageConformance({

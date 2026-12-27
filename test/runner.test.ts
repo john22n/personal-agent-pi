@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
-import { startStorage } from '../src/storage.ts';
+import { startStorage } from './backend.ts';
 import { connect } from '../src/remote.ts';
 import { proxy } from './proxy.ts';
 import { startRunner } from '../src/runner.ts';

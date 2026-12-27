@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
 import { createSession, type EntryId, ROOT_CONVERSATION_ID as id, StorageRequestError } from '@earendil-works/pi-durable';
-import { startStorage } from '../src/storage.ts';
+import { startStorage } from './backend.ts';
 import { connect } from '../src/remote.ts';
 import { proxy } from './proxy.ts';
 import { body, serve } from '../src/http.ts';

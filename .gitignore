@@ -1,2 +1,9 @@
 node_modules/
 *.sqlite*
+.wrangler/
+.dev.vars*
+.env*
+wrangler.*.json*
+wrangler*.toml
+wrangler.jsonc
+test-storage-*/

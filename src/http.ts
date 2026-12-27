@@ -1,14 +1,8 @@
 import { createServer, type IncomingMessage } from 'node:http';
 import { once } from 'node:events';
 import { timingSafeEqual } from 'node:crypto';
-
-export class HttpError extends Error {
-  readonly status: number;
-  constructor(status: number) {
-    super(`HTTP ${status}`);
-    this.status = status;
-  }
-}
+import { HttpError } from './http-error.ts';
+export { HttpError } from './http-error.ts';
 
 export async function body(req: IncomingMessage, limit: number) {
   const chunks: Buffer[] = [];
