@@ -1,0 +1,130 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
+import { createSession, type EntryId, ROOT_CONVERSATION_ID as id, StorageRequestError } from '@earendil-works/pi-durable';
+import { startStorage } from '../src/storage.ts';
+import { connect } from '../src/remote.ts';
+import { proxy } from './proxy.ts';
+import { body, serve } from '../src/http.ts';
+
+test('only authenticated ownership transfer fences an earlier runner', async (t) => {
+  const token = crypto.randomUUID();
+  const service = await startStorage(':memory:', token);
+  t.after(service.close);
+  const first = await connect(service.url, token);
+  await assert.rejects(connect(service.url, 'wrong'), /401/);
+  await first.mintId();
+  const replacement = await connect(service.url, token);
+  await assert.rejects(
+    first.commit([[{ type: 'conversation', value: { id } }]], () => assert.fail(), context),
+    /409/,
+  );
+  assert.equal(await replacement.conversation(id, context), undefined);
+});
+
+test('a lost commit receipt replays once with a stable ID; changed payload is rejected', async (t) => {
+  const token = crypto.randomUUID();
+  const service = await startStorage(':memory:', token);
+  t.after(service.close);
+  const attempts: string[] = [];
+  const transport = await proxy(
+    service.url,
+    (body) => JSON.parse(body).method === 'commit' && attempts.push(body) === 1,
+  );
+  t.after(transport.close);
+  const remote = await connect(transport.url, token);
+  const seqs: number[] = [];
+  const result = await remote.commit(
+    [[{ type: 'conversation', value: { id } }]],
+    (_, seq) => seqs.push(seq),
+    context,
+  );
+  assert.equal(result.stored, 1);
+  assert.equal(seqs.length, 1);
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[0], attempts[1]);
+  const changed = JSON.parse(attempts[0]);
+  changed.args[0][0][0].value.id = 500;
+  const conflict = await fetch(service.url + '/v1/storage', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}` },
+    body: JSON.stringify(changed),
+  });
+  assert.equal(conflict.status, 409);
+  assert.deepEqual((await remote.scanConversations({}, 10, undefined, context)).items, [{ id }]);
+});
+
+test('an unsupported page size fails only the read, not the Pi session', async (t) => {
+  const token = crypto.randomUUID();
+  const service = await startStorage(':memory:', token);
+  t.after(service.close);
+  const remote = await connect(service.url, token);
+  await remote.commit([[{ type: 'conversation', value: { id } }]], () => {}, context);
+  const session = createSession(remote);
+  t.after(() => session.close(context));
+  const scan = (limit: number) => session.commit(tx => tx.scanConversations({}, limit), context);
+  await assert.rejects(scan(0), StorageRequestError);
+  await assert.rejects(scan(1025), StorageRequestError);
+  assert.deepEqual((await scan(1024)).items, [{ id }]);
+});
+
+test('a scan over 4 MiB can be retried with a smaller page in the same session', async (t) => {
+  const token = crypto.randomUUID();
+  const service = await startStorage(':memory:', token);
+  t.after(service.close);
+  const remote = await connect(service.url, token);
+  await remote.commit([[{ type: 'conversation', value: { id } }]], () => {}, context);
+  const data = 'x'.repeat(900 * 1024);
+  for (let i = 0; i < 5; i++) {
+    const value = { id: await remote.mintId<EntryId>(), conversationId: id, kind: 'note', data };
+    const result = await remote.commit([[{ type: 'entry', value }]], () => {}, context);
+    assert.equal(result.stored, 1);
+  }
+  const session = createSession(remote);
+  t.after(() => session.close(context));
+  const scan = (limit: number) => session.commit(tx => tx.scanEntries({ conversationId: id }, limit), context);
+  await assert.rejects(scan(5), StorageRequestError);
+  assert.equal((await scan(4)).items.length, 4);
+});
+
+test('oversize calls fail before any batch is stored; concurrent scans never see partial batches', async (t) => {
+  const token = crypto.randomUUID();
+  const service = await startStorage(':memory:', token);
+  t.after(service.close);
+  const remote = await connect(service.url, token);
+  const write = { type: 'conversation', value: { id } } as const;
+  await assert.rejects(
+    remote.commit(Array(129).fill([write]), () => assert.fail(), context),
+    /413/,
+  );
+  await assert.rejects(
+    remote.commit([[write], Array(1024).fill(write)], () => assert.fail(), context),
+    /413/,
+  );
+  const scan = () => remote.scanConversations({}, 10, undefined, context);
+  assert.deepEqual((await scan()).items, []);
+  const second = await remote.mintId<typeof id>();
+  const [before, committed, after] = await Promise.all([
+    scan(),
+    remote.commit([[write, { type: 'conversation', value: { id: second } }]], () => {}, context),
+    scan(),
+  ]);
+  assert.equal(committed.stored, 1);
+  for (const page of [before, after]) assert.ok([0, 2].includes(page.items.length));
+  assert.deepEqual((await scan()).items, [{ id }, { id: second }]);
+});
+
+test('a mismatched receipt never signals durability', async (t) => {
+  const token = crypto.randomUUID();
+  const broken = await serve(token, async (req) => {
+    const rpc = await body(req, 4096);
+    if (rpc.method === 'claim') return { value: crypto.randomUUID() };
+    return { value: { batchId: crypto.randomUUID(), kind: 'stored', stored: 1, seqs: [1] } };
+  });
+  t.after(broken.close);
+  const remote = await connect(broken.url, token);
+  await assert.rejects(
+    remote.commit([[{ type: 'conversation', value: { id } }]], () => assert.fail(), context),
+    /Invalid receipt/,
+  );
+});
