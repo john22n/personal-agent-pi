@@ -7,13 +7,30 @@ export interface RunnerOwnership {
   pendingRenewalFence?: string;
 }
 
+function validCredential(value: string | undefined): value is string {
+  return typeof value === 'string' && /^[!-~]+$/.test(value);
+}
+
 export async function connect(url: string, token: string, runner?: RunnerOwnership): Promise<Storage> {
   const endpoint = URL.parse(url);
-  const local = endpoint?.protocol === 'http:' && ['127.0.0.1', '[::1]', 'localhost'].includes(endpoint.hostname);
-  if (!endpoint || endpoint.href !== `${endpoint.origin}/` || (!local && endpoint.protocol !== 'https:')) {
+  const local = endpoint && ['127.0.0.1', '[::1]', 'localhost'].includes(endpoint.hostname);
+  if (
+    !endpoint || endpoint.href !== `${endpoint.origin}/` ||
+    (endpoint.protocol !== 'https:' && !(local && endpoint.protocol === 'http:'))
+  ) {
     throw new Error('Expected an HTTPS storage origin or local loopback HTTP origin');
   }
   const rpc = `${endpoint.origin}/v1/storage`;
+  if (!validCredential(token)) throw new Error('Invalid storage token');
+  const headers = new Headers({ authorization: `Bearer ${token}` });
+  if (!local) {
+    const { CF_ACCESS_CLIENT_ID: id, CF_ACCESS_CLIENT_SECRET: secret } = process.env;
+    if (!validCredential(id) || !validCredential(secret)) {
+      throw new Error('Remote storage requires CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET');
+    }
+    headers.set('CF-Access-Client-Id', id);
+    headers.set('CF-Access-Client-Secret', secret);
+  }
   let closed = false;
   let fence = runner?.fence;
   async function call<T>(
@@ -29,7 +46,7 @@ export async function connect(url: string, token: string, runner?: RunnerOwnersh
       const response = await fetch(rpc, {
         method: 'POST',
         redirect: 'error',
-        headers: { authorization: `Bearer ${token}` },
+        headers,
         body,
         signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
       });

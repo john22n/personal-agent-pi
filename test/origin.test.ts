@@ -20,6 +20,36 @@ test('rejects insecure or non-origin storage endpoints before sending credential
   assert.equal(send.mock.callCount(), 0);
 });
 
+test('remote storage requires both Access headers on every call and never sends them to loopback', async (t) => {
+  const token = crypto.randomUUID();
+  const id = crypto.randomUUID();
+  const secret = crypto.randomUUID();
+  const url = 'https://storage.invalid';
+  t.mock.property(process, 'env', { ...process.env, CF_ACCESS_CLIENT_ID: '', CF_ACCESS_CLIENT_SECRET: '' });
+  const send = t.mock.method(globalThis, 'fetch', async (input: string, init: RequestInit) => {
+    const headers = new Headers(init.headers);
+    const remote = input === url + '/v1/storage';
+    assert.equal(headers.get('authorization'), `Bearer ${token}`);
+    assert.equal(headers.get('cf-access-client-id'), remote ? id : null);
+    assert.equal(headers.get('cf-access-client-secret'), remote ? secret : null);
+    assert.equal(init.redirect, 'error');
+    return Response.json({ value: JSON.parse(String(init.body)).method === 'claim' ? crypto.randomUUID() : 7 });
+  });
+  await assert.rejects(connect(url, token), /CF_ACCESS/);
+  process.env.CF_ACCESS_CLIENT_ID = id;
+  await assert.rejects(connect(url, token), /CF_ACCESS/);
+  process.env.CF_ACCESS_CLIENT_SECRET = 'invalid secret';
+  await assert.rejects(connect(url, token), /CF_ACCESS/);
+  process.env.CF_ACCESS_CLIENT_SECRET = secret;
+  await assert.rejects(connect(url, 'invalid\ntoken'), /Invalid storage token/);
+  assert.equal(send.mock.callCount(), 0);
+  const storage = await connect(url, token);
+  assert.equal(await storage.mintId(), 7);
+  await connect('http://127.0.0.1', token);
+  await connect('https://localhost', token);
+  assert.equal(send.mock.callCount(), 4);
+});
+
 test('the runner protects compiled assets and requests on one origin', async (t) => {
   const dir = await mkdtemp('test-assets-');
   const cwd = process.cwd();

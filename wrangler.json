@@ -1,5 +1,8 @@
 {
   "name": "pi-storage-local",
+  "build": {
+    "command": "node -e \"if (process.env.WORKERS_CI) throw Error('Automatic deployment disabled; use an approved manual release')\""
+  },
   "main": "worker/index.ts",
   "compatibility_date": "2026-12-17",
   "compatibility_flags": ["nodejs_compat"],

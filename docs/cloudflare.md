@@ -2,11 +2,19 @@
 
 Use synthetic inputs only. The Node application owns the API, Pi execution and optional compiled UI. The Worker is a storage gateway, not a frontend host. Local checks do not establish hosted latency, available account quota, or permission to deploy.
 
+## Prepare the storage Worker
+
+Run `npm ci --ignore-scripts`, `npm run check` and `npx wrangler deploy --dry-run` from the repository root. The last command bundles the Worker and lists the `STORE` binding without uploading it. The initial SQLite migration declares `OwnerStorage`. No hostname, `workers.dev` endpoint or preview URL is enabled here.
+
+The tracked Worker name is a local placeholder. For an approved manual release, supply the private Worker name with Wrangler's `--name` option outside the repository. Check the override first with `npx wrangler deploy --dry-run --name "$WORKER_NAME"`. Keep [Workers Builds](https://developers.cloudflare.com/workers/ci-cd/builds/configuration/) disconnected: pushes to its production branch can trigger deployments. The Wrangler build command rejects `WORKERS_CI` to stop automatic releases through this configuration. Build credentials are separate from runtime secrets.
+
+After separate approvals, protect the intended HTTPS hostname with an Access **Service Auth** policy restricted to the runner's [service token](https://developers.cloudflare.com/cloudflare-one/access-controls/service-credentials/service-tokens/) before routing it to the Worker. Verify requests without that token are denied even with the storage bearer, and requests with Access alone are rejected by the Worker. Do not configure single-header Access authentication: `Authorization` carries the separate storage bearer. Rotate the Access pair on the runner when replacing the service token and verify the revoked token fails.
+
 ## One application image
 
 Stage a trusted frontend build as `public/index.html` and flat `public/assets/*.js` and `public/assets/*.css` files before `docker build -t pi-local .`. Keep `public/.gitignore` in the staging directory. The image works without a build: `/` returns 404 after authentication. A build must contain only public assets, no symlinks, credentials or private configuration. Source maps and environment files are excluded from the build context. The runner serves `/`, `/assets/…` and `/requests` on one port behind the same API authentication check. Never put a bearer token into the frontend. Browser identity and the UI itself are separate work.
 
-For a private test the runner needs `STORAGE_URL` (HTTPS origin only), `STORAGE_TOKEN` and a separate `API_TOKEN` injected at runtime. The Worker needs only the storage credential. The runner needs no volume. Do not run the development storage command on the VPS, publish a port to the Internet, or use the hosted store as a fallback for local tests.
+For a private test the runner needs `STORAGE_URL` (HTTPS origin only), `STORAGE_TOKEN`, `CF_ACCESS_CLIENT_ID`, `CF_ACCESS_CLIENT_SECRET` and a separate `API_TOKEN` injected at runtime. The Worker needs only `STORAGE_TOKEN` as a runtime secret. Never put these values in build variables. The runner needs no volume. Do not run the development storage command on the VPS, publish a port to the Internet, or use the hosted store as a fallback for local tests.
 
 ## Rotate or revoke access
 
@@ -30,7 +38,7 @@ Each local workerd run used a fresh store and 20 sequential synthetic submission
 
 Deploy the gateway supporting `renew` and `reserveIds` before starting the updated runner. A gateway that lacks these methods cannot support this runner. Recheck [transport limits](storage.md#contract-and-limits) before expanding beyond synthetic requests.
 
-`node test/workload.ts --disposable-store` requires explicit `STORAGE_URL` and `STORAGE_TOKEN`. **It takes ownership and writes data.** Use a fresh, isolated synthetic store with no other runner. Do not target a live store. The command runs a loopback Node API with a temporary API credential and 20 sequential synthetic submissions. It counts storage HTTP attempts from startup through shutdown, times responses through body receipt, and reports nearest-rank p50 and p95 for storage and complete submissions. It does not log tokens or request contents. Do not repeat a failed run until the outcome and resource usage are known.
+`node test/workload.ts --disposable-store` requires explicit `STORAGE_URL` and `STORAGE_TOKEN`, plus the runner's Access pair for non-loopback storage. **It takes ownership and writes data.** Use a fresh, isolated synthetic store with no other runner. Do not target a live store. The command runs a loopback Node API with a temporary API credential and 20 sequential synthetic submissions. It counts storage HTTP attempts from startup through shutdown, times responses through body receipt, and reports nearest-rank p50 and p95 for storage and complete submissions. It does not log tokens or request contents. Do not repeat a failed run until the outcome and resource usage are known.
 
 ## Private verification requires separate approval
 

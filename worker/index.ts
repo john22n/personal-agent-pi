@@ -25,7 +25,8 @@ export default {
     if (!authorized(request.headers.get('authorization'), env.STORAGE_TOKEN)) return failure(401);
     if (request.method !== 'POST' || url.pathname !== '/v1/storage' || url.search) return failure(404);
     try {
-      return await env.STORE.getByName('owner').fetch(request);
+      // Authentication ends at the gateway. Only the payload belongs in the object.
+      return await env.STORE.getByName('owner').fetch(request.url, { method: 'POST', body: request.body });
     } catch {
       return failure(503);
     }
