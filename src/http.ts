@@ -33,7 +33,14 @@ export async function serve(
     try {
       const auth = Buffer.from(req.headers.authorization ?? '');
       if (auth.length !== expected.length || !timingSafeEqual(auth, expected)) throw new HttpError(401);
-      const json = JSON.stringify(await handle(req));
+      const result = await handle(req);
+      if (result instanceof Response) {
+        res.setHeader('content-type', result.headers.get('content-type')!);
+        res.setHeader('x-content-type-options', 'nosniff');
+        res.end(await result.bytes());
+        return;
+      }
+      const json = JSON.stringify(result);
       if (Buffer.byteLength(json) > 4 * 1024 * 1024) throw new HttpError(413);
       res.end(json);
     } catch (error) {

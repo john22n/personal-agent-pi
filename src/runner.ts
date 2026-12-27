@@ -2,6 +2,7 @@ import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
 import { createModels } from '@earendil-works/pi-ai/models';
 import { fauxAssistantMessage, fauxProvider } from '@earendil-works/pi-ai/providers/faux';
 import { createRegistry, Harness, ROOT_CONVERSATION_ID } from '@earendil-works/pi-durable';
+import { readFile } from 'node:fs/promises';
 import { body, HttpError, serve } from './http.ts';
 import { connect } from './remote.ts';
 
@@ -43,6 +44,16 @@ export async function startRunner(
   const service = await serve(
     apiToken,
     async (req) => {
+      if (req.method === 'GET' && req.url && (req.url === '/' || /^\/assets\/[\w.-]+\.(css|js)$/.test(req.url))) {
+        const file = req.url === '/' ? '/index.html' : req.url;
+        const type = file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html';
+        try {
+          return new Response(await readFile(`public${file}`), { headers: { 'content-type': type } });
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new HttpError(404);
+          throw error;
+        }
+      }
       if (req.method === 'GET' && req.url?.startsWith('/requests/')) {
         const requestId = req.url.slice('/requests/'.length);
         if (!validRequestId(requestId)) throw new HttpError(404);

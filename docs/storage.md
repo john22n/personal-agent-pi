@@ -19,7 +19,7 @@ Set two independent disposable bearer tokens in your environment. For example, g
 | `npm run storage` | `STORAGE_TOKEN` | `HOST=127.0.0.1`, `PORT=8787`, `DB_PATH=storage.sqlite` |
 | `npm start` | `STORAGE_TOKEN`, `API_TOKEN` | `HOST=127.0.0.1`, `PORT=3000`, `STORAGE_URL=http://127.0.0.1:8787` |
 
-Start storage first. Use a writable persistent directory for the DB and its WAL/SHM files. For isolated containers, bind each listener with `HOST=0.0.0.0`, set `STORAGE_URL` to the storage service origin **without a trailing slash**, and keep storage private. Only the runner needs both tokens. Plain HTTP is for trusted local testing, not untrusted networks.
+Start storage first. Use a writable persistent directory for the DB and its WAL/SHM files. Only the runner needs both tokens. `STORAGE_URL` must be an HTTPS origin with no credentials, path, query or fragment. For local development only, HTTP works on `127.0.0.1`, `[::1]` or `localhost`. The Docker test shares a loopback interface between the two containers. The runner never follows storage redirects.
 
 ```sh
 curl -fsS -H "Authorization: Bearer $API_TOKEN" -H 'Content-Type: application/json' \

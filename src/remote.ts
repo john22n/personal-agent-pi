@@ -3,6 +3,12 @@ import { StorageRequestError, type Storage, type Seq } from '@earendil-works/pi-
 import { HttpError } from './http.ts';
 
 export async function connect(url: string, token: string): Promise<Storage> {
+  const endpoint = URL.parse(url);
+  const local = endpoint?.protocol === 'http:' && ['127.0.0.1', '[::1]', 'localhost'].includes(endpoint.hostname);
+  if (!endpoint || endpoint.href !== `${endpoint.origin}/` || (!local && endpoint.protocol !== 'https:')) {
+    throw new Error('Expected an HTTPS storage origin or local loopback HTTP origin');
+  }
+  const rpc = `${endpoint.origin}/v1/storage`;
   let closed = false;
   let fence: string | undefined;
   async function call<T>(
@@ -15,7 +21,7 @@ export async function connect(url: string, token: string): Promise<Storage> {
     const body = JSON.stringify({ method, args, fence, batchId });
     async function send() {
       const timeout = AbortSignal.timeout(5000);
-      const response = await fetch(`${url}/v1/storage`, {
+      const response = await fetch(rpc, {
         method: 'POST',
         redirect: 'error',
         headers: { authorization: `Bearer ${token}` },
