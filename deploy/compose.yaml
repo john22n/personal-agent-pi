@@ -1,0 +1,21 @@
+name: pi-agent
+services:
+  runner:
+    image: ${PI_IMAGE:?Set PI_IMAGE to the reviewed release image}
+    pull_policy: never
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    cpus: 0.75
+    mem_limit: 256m
+    memswap_limit: 256m
+    ports:
+      - "127.0.0.1:3100:3000"
+    environment:
+      HOST: 0.0.0.0
+      PORT: "3000"
+      STORAGE_URL: ${STORAGE_URL:?Set the protected storage origin}
+      STORAGE_TOKEN: ${STORAGE_TOKEN:?Missing storage token}
+      CF_ACCESS_CLIENT_ID: ${CF_ACCESS_CLIENT_ID:?Missing Access client ID}
+      CF_ACCESS_CLIENT_SECRET: ${CF_ACCESS_CLIENT_SECRET:?Missing Access client secret}
+      API_TOKEN: ${API_TOKEN:?Missing runner API token}

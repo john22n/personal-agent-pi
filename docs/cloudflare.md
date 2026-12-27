@@ -16,6 +16,35 @@ Stage a trusted frontend build as `public/index.html` and flat `public/assets/*.
 
 For a private test the runner needs `STORAGE_URL` (HTTPS origin only), `STORAGE_TOKEN`, `CF_ACCESS_CLIENT_ID`, `CF_ACCESS_CLIENT_SECRET` and a separate `API_TOKEN` injected at runtime. The Worker needs only `STORAGE_TOKEN` as a runtime secret. Never put these values in build variables. The runner needs no volume. Do not run the development storage command on the VPS, publish a port to the Internet, or use the hosted store as a fallback for local tests.
 
+## Stage a private runner
+
+The [Compose template](../deploy/compose.yaml) uses one preloaded image, no persistent volume and no automatic restart. A new runner takes storage ownership on startup. Stop the old runner before starting a replacement, including during rollback. Never point a rehearsal at a live store.
+
+1. Before an approved rollout, check Docker access, current container limits, available memory and whether the host port in Compose is free. Build outside the VPS. Set `PI_IMAGE` to the reviewed local image tag and supply the five runtime values above through a private environment outside the checkout. Validate with `docker compose -f deploy/compose.yaml config --quiet`. Keep `--quiet` because rendered configuration contains secrets.
+2. After deployment approval, start only the runner with `docker compose -f deploy/compose.yaml up -d runner`. Use the isolated store required by the hosted verification below. Check that unauthenticated requests receive 401 and an authorized synthetic submission can be retrieved. To stop, run `docker compose -f deploy/compose.yaml down` with the same environment. Retain the previous image for rollback.
+3. Run [sh deploy/upstream.sh](../deploy/upstream.sh) in the same environment after startup and whenever the binding changes. It prints the `pi_runner` upstream from Docker's active loopback binding. Stage successful output in the Nginx `http` context, outside any `server` block. Never overwrite a working include on failure.
+4. The [Nginx locations](../deploy/runner.locations.conf) belong only in a dedicated virtual host. They translate `/api/requests` and `/api/requests/<id>` to the runner's `/requests` routes and preserve the API bearer check. They do not authenticate browsers. Keep the host offline until a UI build, owner-only Access with MFA, origin protection and a server-side identity check are ready. Do not trust a client-supplied identity header or inject an unconditional bearer. Before any separately approved cutover, validate Nginx configuration, verify direct-origin and unauthorized requests fail, and check the existing site remains unchanged.
+
+### Local sizing baseline
+
+The read-only runner ran with 0.75 CPU, 256 MiB and no swap. A local Nginx proxy submitted 20 unique synthetic requests sequentially, then five groups of four against the same fresh local workerd store. All 40 completed with exactly 40 effects. The local test shared the host network for loopback storage; a separate bridge test verified the Compose port mapping with disposable Node storage.
+
+| Concurrent requests | Submission p50 / p95 | Runner CPU time per 20 | Cumulative peak memory |
+| --- | --- | --- | --- |
+| 1 | 41 / 46 ms | 317 ms | 44.7 MiB |
+| 4 | 87 / 152 ms | 244 ms | 46.6 MiB |
+
+The same run measured storage deltas immediately before and after each group of 20. A loopback counting proxy recorded successful storage HTTP responses. Startup added 15 calls outside the table, for 301 through the last submission. The final verification read and shutdown are excluded.
+
+| Concurrent requests | Storage calls | Calls per completion | SQLite row changes | Allocated SQLite size | Growth |
+| --- | ---: | ---: | ---: | --- | ---: |
+| 1 | 143 | 7.15 | 542 | 136 → 180 KiB | 44 KiB |
+| 4 | 143 | 7.15 | 543 | 180 → 232 KiB | 52 KiB |
+
+Row changes are differences in `SELECT total_changes()` on the same local Durable Object connection (28 → 570 → 1,113). This counts changed rows, not reads, SQL statements or index writes. A separate read-only SQLite connection measured `PRAGMA page_count` × `PRAGMA page_size` (34 → 45 → 58 pages of 4 KiB), excluding journal files. Neither measure establishes Cloudflare billing or free-tier headroom.
+
+CPU and memory are from the runner's cgroup, excluding the proxy and storage. The second phase used a warm runner. This short run excludes real model calls, UI assets, WAN latency, sustained growth and competing VPS workloads. Recheck headroom under representative load before changing capacity.
+
 ## Rotate or revoke access
 
 After approval, use a fresh high-entropy secret unique to this service and environment. Keep it in a private secret manager. Do not use Cloudflare account credentials as storage tokens. Keep shell tracing off and pass secrets through protected input, never command arguments, image layers, logs or repository files.
