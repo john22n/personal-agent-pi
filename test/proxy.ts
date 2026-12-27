@@ -2,8 +2,8 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { text } from 'node:stream/consumers';
 
-// Drop only after the upstream has sent a complete success response.
-export async function proxy(upstream: string, drop: (body: string) => boolean) {
+// Inject faults only after the upstream has sent a complete success response.
+export async function proxy(upstream: string, fault: (body: string) => boolean | number) {
   const server = createServer(async (req, res) => {
     try {
       const body = await text(req);
@@ -13,7 +13,9 @@ export async function proxy(upstream: string, drop: (body: string) => boolean) {
         headers: { authorization: req.headers.authorization! },
       });
       const result = await response.text();
-      if (response.ok && drop(body)) res.destroy();
+      const failure = response.ok && fault(body);
+      if (failure === true) res.destroy();
+      else if (typeof failure === 'number') res.writeHead(failure).end('{}');
       else res.writeHead(response.status).end(result);
     } catch {
       res.destroy();

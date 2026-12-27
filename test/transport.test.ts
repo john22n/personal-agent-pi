@@ -22,6 +22,42 @@ test('only authenticated ownership transfer fences an earlier runner', async (t)
   assert.equal(await replacement.conversation(id, context), undefined);
 });
 
+test('ID blocks survive owner rotation and a superseded runner cannot renew', async (t) => {
+  const token = crypto.randomUUID();
+  const service = await startStorage(':memory:', token);
+  t.after(service.close);
+  const owner = {};
+  const first = await connect(service.url, token, owner);
+  const ids = await Promise.all(Array.from({ length: 65 }, () => first.mintId()));
+  assert.equal(new Set(ids).size, ids.length);
+  const renewed = await connect(service.url, token, owner);
+  assert.ok(await renewed.mintId() > Math.max(...ids));
+  await assert.rejects(first.conversation(id, context), /409/);
+  const replacement = await connect(service.url, token);
+  await assert.rejects(connect(service.url, token, owner), /409/);
+  assert.ok(await replacement.mintId() > Math.max(...ids));
+});
+
+test('a delayed receipt cannot expose a reserved ID that is already stored', async (t) => {
+  const token = crypto.randomUUID();
+  const service = await startStorage(':memory:', token);
+  t.after(service.close);
+  let candidate: Promise<number> | undefined;
+  const network = await proxy(service.url, (body) => {
+    // The server has committed, but the adapter has not received its receipt yet.
+    if (JSON.parse(body).method === 'commit') candidate = remote.mintId();
+    return false;
+  });
+  t.after(network.close);
+  const remote = await connect(network.url, token, {});
+  const first = await remote.mintId<typeof id>();
+  const explicit = (first + 1) as typeof id;
+  const result = await remote.commit([[{ type: 'conversation', value: { id: explicit } }]], () => {}, context);
+  assert.equal(result.stored, 1);
+  assert.ok(candidate);
+  assert.ok(await candidate > explicit);
+});
+
 test('a lost commit receipt replays once with a stable ID; changed payload is rejected', async (t) => {
   const token = crypto.randomUUID();
   const service = await startStorage(':memory:', token);
@@ -93,6 +129,11 @@ test('oversize calls fail before any batch is stored; concurrent scans never see
   t.after(service.close);
   const remote = await connect(service.url, token);
   const write = { type: 'conversation', value: { id } } as const;
+  const entry = { id: await remote.mintId<EntryId>(), conversationId: id, kind: 'note', data: '界'.repeat(350000) };
+  await assert.rejects(
+    remote.commit([[write], [{ type: 'entry', value: entry }]], () => assert.fail(), context),
+    /413/,
+  );
   await assert.rejects(
     remote.commit(Array(129).fill([write]), () => assert.fail(), context),
     /413/,

@@ -30,6 +30,7 @@ export async function startWorker(path: string, token: string) {
         modules: { 'worker.mjs': { type: 'esm', contents: bundle } },
       },
       env: {
+        TEST_LOOPBACK: { type: 'text', value: '1' },
         STORAGE_TOKEN: { type: 'text', value: token },
         [binding.name]: { type: 'durable-object', worker: config.name, exportName: binding.class_name },
       },
@@ -40,6 +41,7 @@ export async function startWorker(path: string, token: string) {
   });
   return {
     url: (await mf.ready).origin,
+    dispatch: mf.dispatchFetch.bind(mf),
     close: () => mf.dispose(),
     async effectCount() {
       const db = await mf.unsafeGetDurableObjectStorage(config.name, binding.class_name, { name: 'owner' });

@@ -18,6 +18,18 @@ After approval, use a fresh high-entropy secret unique to this service and envir
 
 ## Bounded measurements
 
+`npm run test:worker` runs Pi's storage conformance suite and the transport, runner and Worker checks in local workerd. `npm run check` also checks the Node backend. Neither command needs a Cloudflare account.
+
+Each local workerd run used a fresh store and 20 sequential synthetic submissions, including startup and shutdown. Reserving IDs reduced storage HTTP attempts by 34%. Submission p95 varied across runs. These loopback timings exclude the VPS-to-Cloudflare network and do not measure hosted quotas or concurrent load.
+
+| ID allocation | HTTP attempts | Storage p50 / p95 | Submission p50 / p95 |
+| --- | ---: | ---: | ---: |
+| Individual | 240 | 3.17 / 4.91 ms | 46.81 / 59.37 ms |
+| Blocks of 32 | 158 | 3.09 / 5.67 ms | 31.33 / 39.89 ms |
+| Blocks of 32, repeat during tests | 158 | 3.32 / 7.46 ms | 34.67 / 61.94 ms |
+
+Deploy the gateway supporting `renew` and `reserveIds` before starting the updated runner. A gateway that lacks these methods cannot support this runner. Recheck [transport limits](storage.md#contract-and-limits) before expanding beyond synthetic requests.
+
 `node test/workload.ts --disposable-store` requires explicit `STORAGE_URL` and `STORAGE_TOKEN`. **It takes ownership and writes data.** Use a fresh, isolated synthetic store with no other runner. Do not target a live store. The command runs a loopback Node API with a temporary API credential and 20 sequential synthetic submissions. It counts storage HTTP attempts from startup through shutdown, times responses through body receipt, and reports nearest-rank p50 and p95 for storage and complete submissions. It does not log tokens or request contents. Do not repeat a failed run until the outcome and resource usage are known.
 
 ## Private verification requires separate approval

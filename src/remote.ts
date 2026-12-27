@@ -1,8 +1,13 @@
 import type { Context } from '@earendil-works/chord/context';
-import { StorageRequestError, type Storage, type Seq } from '@earendil-works/pi-durable';
+import { StorageRequestError, type Id, type Storage, type Seq } from '@earendil-works/pi-durable';
 import { HttpError } from './http.ts';
 
-export async function connect(url: string, token: string): Promise<Storage> {
+export interface RunnerOwnership {
+  fence?: string;
+  pendingRenewalFence?: string;
+}
+
+export async function connect(url: string, token: string, runner?: RunnerOwnership): Promise<Storage> {
   const endpoint = URL.parse(url);
   const local = endpoint?.protocol === 'http:' && ['127.0.0.1', '[::1]', 'localhost'].includes(endpoint.hostname);
   if (!endpoint || endpoint.href !== `${endpoint.origin}/` || (!local && endpoint.protocol !== 'https:')) {
@@ -10,9 +15,9 @@ export async function connect(url: string, token: string): Promise<Storage> {
   }
   const rpc = `${endpoint.origin}/v1/storage`;
   let closed = false;
-  let fence: string | undefined;
+  let fence = runner?.fence;
   async function call<T>(
-    method: keyof Storage | 'claim',
+    method: keyof Storage | 'claim' | 'renew' | 'reserveIds',
     args: unknown[],
     signal?: AbortSignal,
   ): Promise<T> {
@@ -49,13 +54,30 @@ export async function connect(url: string, token: string): Promise<Storage> {
       return call<Awaited<ReturnType<Storage[K]>>>(method, args, context.abortSignal);
     };
   }
-  fence = await call<string>('claim', []);
+  if (runner && fence) {
+    runner.pendingRenewalFence ??= crypto.randomUUID();
+    if (await call('renew', [runner.pendingRenewalFence]) !== runner.pendingRenewalFence) throw new Error('Invalid renewal');
+    fence = runner.pendingRenewalFence;
+    runner.pendingRenewalFence = undefined;
+  } else {
+    fence = await call<string>('claim', []);
+    if (!fence || typeof fence !== 'string') throw new Error('Missing ownership fence');
+  }
+  if (runner) runner.fence = fence;
+
+  // Reservations belong to this Session. Never reuse the remainder after a rotation.
+  let next = 1, last = 0;
+  let reservation: Promise<void> | undefined;
+  // Pi serializes commits, but it may mint while a receipt is still in flight.
+  let writing: Promise<unknown> | undefined;
   return {
     async commit(batches, receive) {
-      const result = await call<{ seqs: Seq[]; stored: number; kind: string; refused: string }>(
+      const receipt = call<{ seqs: Seq[]; stored: number; kind: string; refused: string }>(
         'commit',
         [batches],
       );
+      if (runner) writing = receipt;
+      const result = await receipt;
       if (
         !Array.isArray(result.seqs) ||
         result.seqs.length !== result.stored ||
@@ -67,14 +89,46 @@ export async function connect(url: string, token: string): Promise<Storage> {
             typeof result.refused === 'string')
         )
       ) {
+        closed = true;
+        writing = undefined;
         throw new Error('Invalid receipt');
+      }
+      // An explicit record ID can advance the floor past unused reserved IDs.
+      if (runner) {
+        for (const batch of batches.slice(0, result.stored)) {
+          for (const write of batch) {
+            const id = 'value' in write ? write.value.id : 'record' in write ? write.record.id : write.id;
+            next = Math.max(next, id + 1);
+          }
+        }
+        writing = undefined;
       }
       result.seqs.forEach((seq, index) => receive(index, seq));
       return result.kind === 'stored'
         ? { kind: 'stored', stored: result.stored }
         : { kind: 'refused', stored: result.stored, refused: new Error(result.refused) };
     },
-    mintId: () => call('mintId', []),
+    async mintId<I extends Id<string>>() {
+      if (!runner) return call<I>('mintId', []);
+      while (writing || next > last) {
+        if (closed) throw new Error('Storage closed');
+        if (writing) {
+          await writing;
+          continue;
+        }
+        reservation ??= call<[number, number]>('reserveIds', []).then(([start, end]) => {
+          if (!Number.isSafeInteger(start) || start <= last || !Number.isSafeInteger(end) || end < start) {
+            throw new Error('Invalid ID reservation');
+          }
+          next = Math.max(next, start);
+          last = end;
+          reservation = undefined;
+        });
+        await reservation;
+      }
+      if (closed) throw new Error('Storage closed');
+      return next++ as I;
+    },
     conversation: read('conversation'),
     scanConversations: read('scanConversations'),
     entry: read('entry'),

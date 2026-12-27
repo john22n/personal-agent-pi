@@ -7,6 +7,11 @@ test('only the authenticated fixed storage route can claim ownership', async (t)
   const token = crypto.randomUUID();
   const worker = await startWorker(':memory:', token);
   t.after(worker.close);
+  const request = {
+    method: 'POST', headers: { authorization: `Bearer ${token}` }, body: JSON.stringify({ method: 'claim', args: [] }),
+  };
+  assert.equal((await worker.dispatch('http://storage.invalid/v1/storage', request)).status, 403);
+  assert.equal((await worker.dispatch('https://storage.invalid/v1/storage', request)).status, 200);
   const claim = (authorization?: string, route = '/v1/storage') => fetch(worker.url + route, {
     method: 'POST',
     headers: authorization ? { authorization } : {},
@@ -31,6 +36,8 @@ test('a blank storage secret fails closed and an oversized claim cannot fence a 
   const claim = { method: 'claim', args: [] };
   assert.equal((await send(disabled.url, claim)).status, 503);
   const { value: fence } = await (await send(worker.url, claim)).json();
+  assert.equal((await send(worker.url, { method: 'renew', args: [fence], fence })).status, 400);
+  assert.equal((await send(worker.url, { method: 'renew', args: ['-'.repeat(36)], fence })).status, 400);
   assert.equal((await send(worker.url, { ...claim, extra: 'x'.repeat(1024 * 1024) })).status, 413);
   assert.equal((await send(worker.url, { method: 'mintId', args: [], fence })).status, 200);
 });

@@ -18,7 +18,7 @@ const suite = createStorageConformance({
     const token = crypto.randomUUID();
     const service = await startStorage(':memory:', token);
     try {
-      await use(await connect(service.url, token));
+      await use(await connect(service.url, token, {}));
     } finally {
       await service.close();
     }

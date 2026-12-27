@@ -2,9 +2,13 @@ import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
 import { StorageRequestError, type Seq, type Storage, type StorageWrite } from '@earendil-works/pi-durable';
 import { SqliteStorage, type SqliteDatabase, type SqliteExecutor } from '@earendil-works/pi-durable/storage/sqlite';
 import { createHash } from 'node:crypto';
-import { HttpError } from './http-error.ts';
+import { HttpError } from './wire.ts';
 
 export const requestLimit = 1024 * 1024;
+
+function validUuid(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value);
+}
 
 const reads = new Set<keyof Storage>([
   'conversation',
@@ -22,10 +26,12 @@ const reads = new Set<keyof Storage>([
   'findDocument',
 ]);
 
-export async function openProtocol(db: SqliteDatabase) {
+export async function openProtocol(
+  db: SqliteDatabase,
+  onStored: (tx: SqliteExecutor, batch: readonly StorageWrite[]) => Promise<void>,
+) {
   await db.exec(`CREATE TABLE IF NOT EXISTS receipts_v1 (
     id TEXT PRIMARY KEY, digest TEXT NOT NULL, result TEXT NOT NULL)`);
-  await db.exec('CREATE TABLE IF NOT EXISTS synthetic_effects (submission_id INTEGER PRIMARY KEY)');
   await db.exec(`CREATE TABLE IF NOT EXISTS owner_v1 (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1), fence TEXT NOT NULL, minted INTEGER NOT NULL)`);
   // Join Pi's transaction to the receipt transaction. Only the serialized commit below
@@ -54,22 +60,32 @@ export async function openProtocol(db: SqliteDatabase) {
           return { value: owner };
         }
         const owner = await db.get<{ fence: string; minted: number }>('SELECT fence, minted FROM owner_v1');
+        if (method === 'renew' && owner) {
+          // Retry a lost rotation response without ever taking over a different runner.
+          const [next] = args;
+          if (!validUuid(next) || !validUuid(fence) || next === fence) throw new HttpError(400);
+          if (owner.fence === next) return { value: next };
+          if (owner.fence !== fence) throw new HttpError(409);
+          await db.run('UPDATE owner_v1 SET fence = ?', next);
+          return { value: next };
+        }
         if (!owner || fence !== owner.fence) throw new HttpError(409);
-        if (method === 'mintId') {
+        if (method === 'mintId' || method === 'reserveIds') {
           // Pi advances its durable ID floor on commit. A live runner can also hold
           // IDs minted but not yet committed when the object is evicted.
-          let value;
+          let value, last;
           try {
             value = Math.max(await store.mintId(), owner.minted + 1);
             if (!Number.isSafeInteger(value)) throw new Error('ID space is exhausted');
+            last = method === 'reserveIds' ? Math.min(value + 31, Number.MAX_SAFE_INTEGER) : value;
           } catch (error) {
             return { failure: String(error) };
           }
-          await db.run('UPDATE owner_v1 SET minted = ?', value);
-          return { value };
+          await db.run('UPDATE owner_v1 SET minted = ?', last);
+          return { value: method === 'reserveIds' ? [value, last] : value };
         }
         if (method === 'commit') {
-          if (typeof batchId !== 'string' || !/^[a-f0-9-]{36}$/.test(batchId)) throw new HttpError(400);
+          if (!validUuid(batchId)) throw new HttpError(400);
           const batches: StorageWrite[][] = args[0];
           if (
             !Array.isArray(batches) ||
@@ -94,15 +110,7 @@ export async function openProtocol(db: SqliteDatabase) {
             active = tx;
             try {
               const result = await store.commit(batches, (_, seq) => seqs.push(seq), context);
-              // Only the durable prefix can produce effects. The same fence and transaction
-              // cover Pi completion, the synthetic sink and the replay receipt.
-              for (const batch of batches.slice(0, result.stored)) {
-                for (const write of batch) {
-                  if (write.type === 'submission' && write.value.type === 'input' && write.value.status === 'done') {
-                    await tx.run('INSERT INTO synthetic_effects VALUES (?) ON CONFLICT DO NOTHING', write.value.id);
-                  }
-                }
-              }
+              for (const batch of batches.slice(0, result.stored)) await onStored(tx, batch);
               const value = {
                 batchId,
                 seqs,
@@ -144,11 +152,6 @@ export async function openProtocol(db: SqliteDatabase) {
         () => {},
       );
       return result;
-    },
-    async effectCount() {
-      await tail;
-      const row = await db.get<{ count: number }>('SELECT count(*) AS count FROM synthetic_effects');
-      return row!.count;
     },
     async close() {
       await tail;

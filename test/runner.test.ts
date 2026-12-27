@@ -134,6 +134,59 @@ test('a successful check in flight cannot authorize work after storage stops', {
   assert.equal(await db.effectCount(), 1);
 });
 
+test('the same runner resumes uncertain work after lost admission and renewal replies', { timeout: 15000 }, async (t) => {
+  const db = await startStorage(':memory:', storageToken);
+  t.after(db.close);
+  let lost = 0;
+  const renewalFaults = [true, 429, 408];
+  const network = await proxy(db.url, (body) => {
+    const { method } = JSON.parse(body);
+    if (method === 'commit' && body.includes('demo-1') && lost < 2) {
+      lost++;
+      return true;
+    }
+    if (method === 'renew') return renewalFaults.shift() ?? false;
+    return false;
+  });
+  t.after(network.close);
+  const app = await startRunner(network.url, storageToken, apiToken);
+  t.after(app.close);
+  const endpoint = app.url + '/requests';
+  assert.equal((await fetch(endpoint, post)).status, 503);
+  await t.waitFor(async () => {
+    const response = await fetch(endpoint + '/demo-1', { headers });
+    assert.equal((await response.json()).status, 'done');
+  }, { timeout: 10000, interval: 100 });
+  assert.equal(renewalFaults.length, 0);
+  assert.equal((await fetch(endpoint, post)).status, 200);
+  assert.equal(await db.effectCount(), 1);
+});
+
+test('concurrent maximum-length keys and duplicate deliveries produce one effect per input', async (t) => {
+  const db = await startStorage(':memory:', storageToken);
+  t.after(db.close);
+  const app = await startRunner(db.url, storageToken, apiToken);
+  t.after(app.close);
+  const endpoint = app.url + '/requests';
+  const keys = Array.from({ length: 16 }, (_, i) => String(i).padStart(64, 'x'));
+  const ids = await Promise.all([...keys, ...keys].map(async (requestId) => {
+    const response = await fetch(endpoint, { ...post, body: JSON.stringify({ requestId }) });
+    assert.equal(response.status, 200);
+    const record = await response.json();
+    assert.partialDeepStrictEqual(record, { requestId, status: 'done' });
+    return record.id;
+  }));
+  assert.deepEqual(ids.slice(0, keys.length), ids.slice(keys.length));
+  assert.equal(new Set(ids).size, keys.length);
+  assert.equal((await fetch(endpoint, { ...post, body: 'x'.repeat(1025) })).status, 413);
+  const remote = await connect(db.url, storageToken);
+  const completed = (await remote.scanSubmissions({}, 1, undefined, context)).items[0];
+  // A separate commit has a new receipt ID. The sink must independently deduplicate it.
+  const replay = await remote.commit([[{ type: 'submission', value: completed }]], () => {}, context);
+  assert.equal(replay.stored, 1);
+  assert.equal(await db.effectCount(), keys.length);
+});
+
 test('an offline store cannot be replaced by cached success', async (t) => {
   const db = await startStorage(':memory:', storageToken);
   const app = await startRunner(db.url, storageToken, apiToken);

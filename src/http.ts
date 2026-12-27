@@ -1,23 +1,7 @@
 import { createServer, type IncomingMessage } from 'node:http';
 import { once } from 'node:events';
-import { timingSafeEqual } from 'node:crypto';
-import { HttpError } from './http-error.ts';
-export { HttpError } from './http-error.ts';
-
-export async function body(req: IncomingMessage, limit: number) {
-  const chunks: Buffer[] = [];
-  let bytes = 0;
-  for await (const chunk of req) {
-    bytes += chunk.length;
-    if (bytes > limit) throw new HttpError(413);
-    chunks.push(chunk);
-  }
-  try {
-    return JSON.parse(Buffer.concat(chunks).toString());
-  } catch {
-    throw new HttpError(400);
-  }
-}
+import { authorized, encode, HttpError } from './wire.ts';
+export { body, HttpError } from './wire.ts';
 
 export async function serve(
   token: string,
@@ -26,13 +10,11 @@ export async function serve(
   host = '127.0.0.1',
 ) {
   if (!token?.trim()) throw new Error('Bearer token required');
-  const expected = Buffer.from(`Bearer ${token}`);
   const server = createServer({ requestTimeout: 10000 }, async (req, res) => {
     res.setHeader('content-type', 'application/json');
     res.setHeader('cache-control', 'no-store');
     try {
-      const auth = Buffer.from(req.headers.authorization ?? '');
-      if (auth.length !== expected.length || !timingSafeEqual(auth, expected)) throw new HttpError(401);
+      if (!authorized(req.headers.authorization, token)) throw new HttpError(401);
       const result = await handle(req);
       if (result instanceof Response) {
         res.setHeader('content-type', result.headers.get('content-type')!);
@@ -40,9 +22,7 @@ export async function serve(
         res.end(await result.bytes());
         return;
       }
-      const json = JSON.stringify(result);
-      if (Buffer.byteLength(json) > 4 * 1024 * 1024) throw new HttpError(413);
-      res.end(json);
+      res.end(encode(result));
     } catch (error) {
       res.writeHead(error instanceof HttpError ? error.status : 503).end('{}');
     }
