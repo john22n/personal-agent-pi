@@ -1,7 +1,86 @@
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
+import { promisify } from 'node:util';
+import { startRunner } from '../src/runner.ts';
+import { proxy } from './proxy.ts';
 import { startWorker } from './worker.ts';
+
+async function startTestOwner(t: TestContext) {
+  const ownerToken = crypto.randomUUID();
+  const benchmarkSecret = crypto.randomUUID();
+  const worker = await startWorker(':memory:', ownerToken, { entry: 'worker/testing.ts', benchmarkSecret });
+  t.after(worker.close);
+  const apiToken = crypto.randomUUID();
+  const owner = await startRunner(worker.url, ownerToken, apiToken);
+  t.after(owner.close);
+  const headers = { authorization: `Bearer ${apiToken}` };
+  const submit = (url: string, requestId: string) => fetch(url + '/requests', {
+    method: 'POST', headers, body: JSON.stringify({ requestId }),
+  });
+  return { ownerToken, benchmarkSecret, worker, owner, apiToken, headers, submit };
+}
+
+test('test release preflight rejects the reserved owner prefix', async () => {
+  const check = (ownerToken: string) => promisify(execFile)(process.execPath, ['deploy/check-test-credentials.ts'], {
+    env: { TEST_STORAGE_TOKEN: ownerToken },
+  });
+  const ownerToken = crypto.randomUUID();
+  await check(ownerToken);
+  await assert.rejects(check(`benchmark.${ownerToken}`), /reserved benchmark prefix/);
+});
+
+test('mixed benchmark credentials cannot claim either store', async (t) => {
+  const { ownerToken, benchmarkSecret, worker, owner, submit } = await startTestOwner(t);
+  const network = await proxy(worker.url, () => false);
+  t.after(network.close);
+  const env = { STORAGE_URL: network.url, STORAGE_TOKEN: ownerToken, BENCHMARK_STORAGE_TOKEN: benchmarkSecret };
+  for (const mode of ['--disposable-store', '--test-worker']) {
+    await assert.rejects(promisify(execFile)(process.execPath, ['test/workload.ts', mode], { env }), /mixed credentials/i);
+  }
+  assert.equal(network.requests, 0);
+  assert.equal((await submit(owner.url, 'still-owner')).status, 200);
+  assert.equal(await worker.effectCount(), 1);
+});
+
+test('testing credentials isolate benchmark submissions without replacing the owner', async (t) => {
+  const { benchmarkSecret, worker, owner, apiToken, headers, submit } = await startTestOwner(t);
+  assert.equal((await submit(owner.url, 'existing')).status, 200);
+  const benchmark = await startRunner(worker.url, `benchmark.${benchmarkSecret}`, apiToken);
+  t.after(benchmark.close);
+  assert.equal((await fetch(benchmark.url + '/requests/existing', { headers })).status, 404);
+  assert.equal((await submit(benchmark.url, 'sample')).status, 200);
+  assert.equal((await fetch(owner.url + '/requests/sample', { headers })).status, 404);
+  assert.equal((await submit(owner.url, 'after')).status, 200);
+  assert.equal(await worker.effectCount('owner'), 2);
+  assert.equal(await worker.effectCount('benchmark'), 1);
+});
+
+test('benchmark credentials require the testing entry and an independent secret', async () => {
+  const ownerToken = crypto.randomUUID();
+  const benchmarkSecret = crypto.randomUUID();
+  for (const [entry, configuredBenchmarkSecret, bearer, status] of [
+    [undefined, benchmarkSecret, `benchmark.${benchmarkSecret}`, 401],
+    ['worker/testing.ts', benchmarkSecret, `benchmark.${ownerToken}`, 401],
+    ['worker/testing.ts', benchmarkSecret, benchmarkSecret, 401],
+    ['worker/testing.ts', undefined, `benchmark.${benchmarkSecret}`, 503],
+    ['worker/testing.ts', ownerToken, `benchmark.${ownerToken}`, 503],
+    ['worker/testing.ts', ownerToken, ownerToken, 503],
+    ['worker/testing.ts', '', 'benchmark.', 503],
+  ] as const) {
+    const worker = await startWorker(':memory:', ownerToken, { entry, benchmarkSecret: configuredBenchmarkSecret });
+    try {
+      const response = await fetch(worker.url + '/v1/storage', {
+        method: 'POST', headers: { authorization: `Bearer ${bearer}` },
+        body: JSON.stringify({ method: 'claim', args: [] }),
+      });
+      assert.equal(response.status, status);
+    } finally {
+      await worker.close();
+    }
+  }
+});
 
 test('only the authenticated fixed storage route can claim ownership', async (t) => {
   const token = crypto.randomUUID();

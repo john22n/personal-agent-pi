@@ -9,15 +9,25 @@ let token, url, worker;
 if (mode === '--local') {
   const { startWorker } = await import('./worker.ts');
   token = crypto.randomUUID();
-  worker = await startWorker(':memory:', token, 'worker/benchmark.ts');
+  worker = await startWorker(':memory:', token, { entry: 'worker/benchmark.ts' });
   cleanup.defer(worker.close);
   url = worker.url;
-} else if (mode === '--disposable-store') {
-  token = process.env.STORAGE_TOKEN;
+} else if (mode === '--test-worker' || mode === '--disposable-store') {
+  const { STORAGE_TOKEN: ownerToken, BENCHMARK_STORAGE_TOKEN: benchmarkSecret } = process.env;
+  if (ownerToken !== undefined && benchmarkSecret !== undefined) {
+    throw new Error('Refusing mixed credentials: supply only the token for the selected mode');
+  }
   url = process.env.STORAGE_URL;
-  if (!token || !url) throw new Error('Requires STORAGE_TOKEN and STORAGE_URL');
+  if (mode === '--test-worker') {
+    if (!benchmarkSecret?.trim() || !url) throw new Error('Requires BENCHMARK_STORAGE_TOKEN and STORAGE_URL');
+    const { benchmarkToken } = await import('./benchmark-auth.ts');
+    token = benchmarkToken(benchmarkSecret);
+  } else {
+    if (!ownerToken || !url) throw new Error('Requires STORAGE_TOKEN and STORAGE_URL');
+    token = ownerToken;
+  }
 } else {
-  throw new Error('Choose --local or --disposable-store');
+  throw new Error('Choose --local, --test-worker or --disposable-store');
 }
 
 const calls: number[] = [];

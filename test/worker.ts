@@ -4,7 +4,11 @@ import config from '../wrangler.json' with { type: 'json' };
 
 const bundles = new Map<string, string>();
 
-export async function startWorker(path: string, token: string, entry = config.main) {
+export async function startWorker(
+  path: string,
+  ownerToken: string,
+  { entry = config.main, benchmarkSecret }: { entry?: string; benchmarkSecret?: string } = {},
+) {
   const bundle = bundles.get(entry) ?? (await build({
     entryPoints: [entry],
     bundle: true,
@@ -32,7 +36,8 @@ export async function startWorker(path: string, token: string, entry = config.ma
       },
       env: {
         TEST_LOOPBACK: { type: 'text', value: '1' },
-        STORAGE_TOKEN: { type: 'text', value: token },
+        STORAGE_TOKEN: { type: 'text', value: ownerToken },
+        ...(benchmarkSecret === undefined ? {} : { BENCHMARK_STORAGE_TOKEN: { type: 'text' as const, value: benchmarkSecret } }),
         [binding.name]: { type: 'durable-object', worker: config.name, exportName: binding.class_name },
       },
       exports: {
@@ -59,8 +64,8 @@ export async function startWorker(path: string, token: string, entry = config.ma
       };
       return { reads: counter('reads'), writes: counter('writes'), bytes: counter('bytes'), requests: counter('requests') };
     },
-    async effectCount() {
-      const db = await mf.unsafeGetDurableObjectStorage(config.name, binding.class_name, { name: 'owner' });
+    async effectCount(name: 'owner' | 'benchmark' = 'owner') {
+      const db = await mf.unsafeGetDurableObjectStorage(config.name, binding.class_name, { name });
       return (await db.exec('SELECT count(*) AS count FROM synthetic_effects'))[0].count;
     },
   };
