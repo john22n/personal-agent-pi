@@ -67,6 +67,12 @@ Each local workerd run used a fresh store and 20 sequential synthetic submission
 
 Deploy the gateway supporting `renew` and `reserveIds` before starting the updated runner. A gateway that lacks these methods cannot support this runner. Recheck [transport limits](storage.md#contract-and-limits) before expanding beyond synthetic requests.
 
+Run `node test/workload.ts --local` for 20 sequential synthetic messages against a fresh in-memory workerd instance. This ignores hosted storage settings, checks for 20 stored effects and discards the store on exit. The output separates startup, submission and shutdown HTTP attempts. Storage latency includes all phases; submission latency excludes startup and shutdown. HTTP attempts are not SQLite row counts.
+
+The local benchmark counts SQL cursor reads and writes, including index writes, and samples allocated database bytes after each phase. Per-message averages use only the submission phase. Allocation grows in pages, so a short run cannot predict long-term retention. Only Miniflare loads the instrumented entry point; the deployed Worker has no metrics route.
+
+The illustrative write budget reserves 20% of 100,000 daily writes, subtracts one startup and shutdown, then divides the remainder by measured writes per message and rounds down. For example, 122 startup writes, 1,302 writes for 20 messages and zero shutdown writes give 1,227 synthetic messages/day. This assumes no extra retries or other usage beyond the reserve. It does not measure Cloudflare billing, other quotas or real chat capacity.
+
 `node test/workload.ts --disposable-store` requires explicit `STORAGE_URL` and `STORAGE_TOKEN`, plus the runner's Access pair for non-loopback storage. **It takes ownership and writes data.** Use a fresh, isolated synthetic store with no other runner. Do not target a live store. The command runs a loopback Node API with a temporary API credential and 20 sequential synthetic submissions. It counts storage HTTP attempts from startup through shutdown, times responses through body receipt, and reports nearest-rank p50 and p95 for storage and complete submissions. It does not log tokens or request contents. Do not repeat a failed run until the outcome and resource usage are known.
 
 ## Private verification requires separate approval

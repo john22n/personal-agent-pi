@@ -3,9 +3,21 @@ import assert from 'node:assert/strict';
 import { subscribe } from 'node:diagnostics_channel';
 import { startRunner } from '../src/runner.ts';
 
-const { STORAGE_URL, STORAGE_TOKEN } = process.env;
-if (!STORAGE_URL || !STORAGE_TOKEN || process.argv[2] !== '--disposable-store') {
-  throw new Error('Requires --disposable-store, STORAGE_URL and STORAGE_TOKEN');
+const mode = process.argv.length === 3 ? process.argv[2] : undefined;
+await using cleanup = new AsyncDisposableStack();
+let token, url, worker;
+if (mode === '--local') {
+  const { startWorker } = await import('./worker.ts');
+  token = crypto.randomUUID();
+  worker = await startWorker(':memory:', token, 'worker/benchmark.ts');
+  cleanup.defer(worker.close);
+  url = worker.url;
+} else if (mode === '--disposable-store') {
+  token = process.env.STORAGE_TOKEN;
+  url = process.env.STORAGE_URL;
+  if (!token || !url) throw new Error('Requires STORAGE_TOKEN and STORAGE_URL');
+} else {
+  throw new Error('Choose --local or --disposable-store');
 }
 
 const calls: number[] = [];
@@ -25,8 +37,16 @@ subscribe('undici:request:trailers', (message) => {
 });
 
 const apiToken = crypto.randomUUID();
-const app = await startRunner(STORAGE_URL, STORAGE_TOKEN, apiToken);
+console.log(`Started ${mode} at ${new Date().toISOString()}`);
+const runnerStart = performance.now();
+const app = await startRunner(url, token, apiToken);
+const startupAttempts = attempts;
+console.log(`Runner startup: ${(performance.now() - runnerStart).toFixed(2)} ms, ${startupAttempts} storage attempts`);
+let afterStartup, afterSubmissions;
+let attemptsBeforeClose: number;
+let submissionAttempts: number;
 try {
+  afterStartup = await worker?.snapshot();
   for (let i = 0; i < 20; i++) {
     const requestId = crypto.randomUUID();
     const start = performance.now();
@@ -40,12 +60,39 @@ try {
     assert.partialDeepStrictEqual(await response.json(), { requestId, status: 'done' });
     turns.push(performance.now() - start);
   }
+  afterSubmissions = await worker?.snapshot();
 } finally {
+  attemptsBeforeClose = attempts;
+  submissionAttempts = attemptsBeforeClose - startupAttempts;
   await app.close();
-  console.log(`Storage HTTP attempts including startup and shutdown: ${attempts}`);
+  console.log(`Finished at ${new Date().toISOString()}: ${turns.length} completed`);
+  console.log(`Storage HTTP attempts: ${submissionAttempts} during submissions, ${attempts - attemptsBeforeClose} shutdown, ${attempts} total`);
 }
 assert.equal(calls.length, attempts);
 assert.ok(attempts > 0);
+console.log(`Storage HTTP attempts per message: ${submissionAttempts / turns.length}`);
+if (worker) {
+  assert.ok(afterStartup && afterSubmissions);
+  const afterShutdown = await worker.snapshot();
+  assert.equal(afterStartup.requests, startupAttempts);
+  assert.equal(afterSubmissions.requests, attemptsBeforeClose);
+  assert.equal(afterShutdown.requests, attempts);
+  const effects = await worker.effectCount();
+  assert.equal(effects, turns.length);
+  console.log(`Local synthetic effects: ${effects}`);
+  const reads = afterSubmissions.reads - afterStartup.reads;
+  const writes = afterSubmissions.writes - afterStartup.writes;
+  const growth = afterSubmissions.bytes - afterStartup.bytes;
+  const shutdownWrites = afterShutdown.writes - afterSubmissions.writes;
+  assert.ok(writes > 0 && reads > 0);
+  console.log(`Local SQLite startup: ${afterStartup.reads} rows read, ${afterStartup.writes} written, ${afterStartup.bytes} bytes`);
+  console.log(`Local SQLite submissions: ${reads} rows read, ${writes} written, ${afterSubmissions.bytes} bytes`);
+  console.log(`Local SQLite shutdown: ${afterShutdown.reads - afterSubmissions.reads} rows read, ${shutdownWrites} written, ${afterShutdown.bytes} bytes`);
+  console.log(`Per message: ${reads / turns.length} rows read, ${writes / turns.length} written, ${growth / turns.length} bytes growth`);
+  const budget = Math.max(0, 100_000 * 0.8 - afterStartup.writes - shutdownWrites);
+  const messages = Math.floor(budget * turns.length / writes);
+  console.log(`Local write-only estimate: ${messages} synthetic messages/day (100,000 writes, 20% reserve, one start/stop, no extra retries). Not hosted billing.`);
+}
 for (const [label, samples] of [['Storage HTTP', calls], ['Synthetic POST', turns]] as const) {
   samples.sort((a, b) => a - b);
   const percentile = (p: number) => samples[Math.ceil(p * samples.length) - 1].toFixed(2);
