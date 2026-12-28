@@ -85,6 +85,12 @@ Run `node test/workload.ts --test-worker` only with approval, the testing `STORA
 
 The fixed `benchmark` object persists between runs. Confirm it is unused before the first run; never assume a retry starts fresh. Keep owner traffic idle during measurement because namespace totals include both objects. Do not reset either object without approval.
 
+### Verify a cold owner without restarting the runner
+
+`npm run test:worker` evicts the local owner through Miniflare while the same runner stays alive. For a separately approved hosted check, dry-run `npx wrangler deploy worker/recovery.ts --dry-run` and follow the test release checks above. This temporary entry wraps `worker/testing.ts` and adds an HTTPS owner-only `GET /v1/recovery`. It reports a random per-instance marker, the effect count and the lowest synthetic submission ID. It cannot trigger a restart. Keep the test owner idle with exactly one completed synthetic submission and one matching effect. Never target production or the benchmark object.
+
+After separate deployment and retry approval, stream `test/recovery.ts` into the existing test runner with `docker exec -i <runner> node --input-type=module-typescript - <expected-test-origin> <original-request-id> <submission-number> < test/recovery.ts`. The checker reads the original result, waits 150 seconds, requires a changed marker and reads the result again before retrying the same key once. It checks the final result and effect again. An unchanged marker is inconclusive. Stop on failure; do not rerun automatically. Restore `worker/testing.ts` with approval and verify the diagnostic route is gone.
+
 ## Private verification requires separate approval
 
 Obtain approval for resource creation, credential provisioning, private deployment and VPS changes before each action. Use an isolated SQLite namespace and a private HTTPS gateway. Confirm the account is eligible and has headroom before sending requests. Never upgrade billing, run conformance against a shared store or test on personal data.

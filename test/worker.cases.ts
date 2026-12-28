@@ -1,16 +1,18 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { channel } from 'node:diagnostics_channel';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { startRunner } from '../src/runner.ts';
 import { proxy } from './proxy.ts';
+import { verifyRecovery } from './recovery.ts';
 import { startWorker } from './worker.ts';
 
-async function startTestOwner(t: TestContext) {
+async function startTestOwner(t: TestContext, entry = 'worker/testing.ts') {
   const ownerToken = crypto.randomUUID();
   const benchmarkSecret = crypto.randomUUID();
-  const worker = await startWorker(':memory:', ownerToken, { entry: 'worker/testing.ts', benchmarkSecret });
+  const worker = await startWorker(':memory:', ownerToken, { entry, benchmarkSecret });
   t.after(worker.close);
   const apiToken = crypto.randomUUID();
   const owner = await startRunner(worker.url, ownerToken, apiToken);
@@ -21,6 +23,43 @@ async function startTestOwner(t: TestContext) {
   });
   return { ownerToken, benchmarkSecret, worker, owner, apiToken, headers, submit };
 }
+
+test('recovery requires a new owner instance before retrying the same submission', async (t) => {
+  const { ownerToken, apiToken, benchmarkSecret, worker, owner, submit } = await startTestOwner(t, 'worker/recovery.ts');
+  const requestId = crypto.randomUUID();
+  const result = await submit(owner.url, requestId);
+  const { id } = await result.json();
+  const url = 'https://storage.invalid/v1/recovery';
+  const probe = (bearer: string) => worker.dispatch(url, { headers: { authorization: `Bearer ${bearer}` } });
+  assert.equal((await probe(`benchmark.${benchmarkSecret}`)).status, 401);
+  assert.equal((await worker.dispatch(url)).status, 401);
+  const events: string[] = [];
+  const requests = channel('undici:request:create');
+  const record = (message: unknown) => {
+    const { request } = message as { request: { origin: string; method: string; path: string } };
+    if (request.origin === owner.url) events.push(`${request.method} ${request.path}`);
+  };
+  requests.subscribe(record);
+  t.after(() => { requests.unsubscribe(record); });
+  const snapshot = async () => {
+    const data = await (await probe(ownerToken)).json();
+    events.push('snapshot');
+    return data;
+  };
+  const check = (pause: () => Promise<void>) => verifyRecovery(owner.url, apiToken, requestId, id, snapshot, pause);
+  const read = `GET /requests/${requestId}`;
+  await assert.rejects(check(async () => {}), /same instance/);
+  assert.deepEqual(events, [read, 'snapshot', 'snapshot']);
+  events.length = 0;
+  await check(async () => {
+    await worker.evictOwner();
+    events.push('evicted');
+  });
+  assert.deepEqual(events, [read, 'snapshot', 'evicted', 'snapshot', read, 'POST /requests', read, 'snapshot']);
+  assert.equal(await worker.effectCount(), 1);
+  assert.equal((await submit(owner.url, 'extra')).status, 200);
+  await assert.rejects(check(worker.evictOwner), /exactly one effect/);
+});
 
 test('test release preflight rejects the reserved owner prefix', async () => {
   const check = (ownerToken: string) => promisify(execFile)(process.execPath, ['deploy/check-test-credentials.ts'], {

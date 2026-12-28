@@ -49,6 +49,7 @@ export async function startWorker(
     url: (await mf.ready).origin,
     dispatch: mf.dispatchFetch.bind(mf),
     close: () => mf.dispose(),
+    evictOwner: () => mf.unsafeEvictDurableObject(config.name, binding.class_name, { name: 'owner' }),
     async snapshot() {
       const store = await mf.getDurableObjectNamespace(binding.name);
       const response = await store.getByName('owner').fetch('http://localhost/metrics');
