@@ -91,6 +91,29 @@ The fixed `benchmark` object persists between runs. Confirm it is unused before 
 
 After separate deployment and retry approval, stream `test/recovery.ts` into the existing test runner with `docker exec -i <runner> node --input-type=module-typescript - <expected-test-origin> <original-request-id> <submission-number> < test/recovery.ts`. The checker reads the original result, waits 150 seconds, requires a changed marker and reads the result again before retrying the same key once. It checks the final result and effect again. An unchanged marker is inconclusive. Stop on failure; do not rerun automatically. Restore `worker/testing.ts` with approval and verify the diagnostic route is gone.
 
+## Hosted synthetic results
+
+One VPS run completed 20 sequential submissions in 6.46 seconds, including 1.09 seconds of startup. The benchmark database contained 20 synthetic effects. The client counted 15 storage attempts at startup, 143 during submissions and none at shutdown. The testing namespace reported 158 requests and zero errors for the corresponding minute.
+
+| Measurement | Observed |
+| --- | ---: |
+| Storage response p50 / p95, all attempts | 39.65 / 52.00 ms |
+| Synthetic submission p50 / p95 | 252.63 / 318.58 ms |
+| Durable Object CPU / duration | 161.87 ms / 0.262 GB-s |
+| SQLite rows read / written | 2,887 / 1,426 |
+
+At 1,426 writes per batch, 56 whole batches (1,120 synthetic submissions) use 79,856 writes. This leaves about 20% of the daily write allowance if nothing else uses it. This write-only estimate assumes repeated batches of the same cost and excludes real inference and tool use.
+
+The account dashboard after testing showed 222 of 100,000 daily Worker requests, 206 Durable Object requests, 0.361 GB-s, about 3,520 rows read and 1,500 written. All were within the free allowances. Total SQL storage rose from 139.26 kB to 462.85 kB, a 323.59 kB increase across the entire test period. That includes other checks and cannot establish growth per submission. The testing Worker's 24-hour overview showed 269 invocations, zero errors and a CPU time of 513 µs. That summary does not isolate the benchmark or identify a percentile.
+
+The separate Worker Metrics view showed no samples for the selected 24 hours. The scoped Worker analytics queries also returned no samples for the benchmark minute. Record Worker CPU percentiles as unavailable, not zero. The Durable Object CPU total above measures a different component.
+
+The original synthetic submission survived container replacement and a separate change of the in-memory Durable Object instance. The runner retrieved the same completed ID before each retry. The instance check found one matching effect before and after retry. After restoring the normal testing entry, the diagnostic route returned 404 with owner authentication.
+
+A separate client outside the VPS simulated loss of connectivity to the hosted benchmark store by blocking both attempts to send an admission commit. The runner returned 503. After a replacement runner claimed ownership, the store rejected the delayed commit and the old owner's renewal with 409. All 20 prior submission records were unchanged and the failed request was absent. This exercised a client-side outage. The local outage test also checks the effect table directly.
+
+After a full VPS reboot, the Linux boot ID changed and both existing sites returned HTTP 200. The verification script started the same read-only runner container with no mounts and a loopback-only port. It retrieved the original completed submission before retrying (191 ms). The same-key retry (309 ms) and final read (165 ms) both returned the original request ID, submission ID and completed status. This demonstrates recovery with an explicit container start. The runner does not start automatically on boot.
+
 ## Private verification requires separate approval
 
 Obtain approval for resource creation, credential provisioning, private deployment and VPS changes before each action. Use an isolated SQLite namespace and a private HTTPS gateway. Confirm the account is eligible and has headroom before sending requests. Never upgrade billing, run conformance against a shared store or test on personal data.
