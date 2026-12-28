@@ -1,6 +1,8 @@
 # personal-agent-pi
 
-This experiment tests whether Pi Durable can recover a synthetic request after the application runner disappears. The runner talks to a separate storage service. Only that service owns the database. Keep the application isolated and use synthetic inputs only. There is no browser sign-in or production deployment.
+This experiment tests whether Pi Durable can recover a synthetic request after the application runner disappears. The runner talks to a separate storage service. Only that service owns the database. Keep the application isolated and use synthetic inputs only.
+
+The runner verifies [Cloudflare Access browser identities](docs/cloudflare.md#owner-browser-access) locally with signed test assertions. Cloudflare handles passkey sign-in. A frontend build and a separately approved private check are still needed to verify sign-in on real devices.
 
 ## Run the checks
 

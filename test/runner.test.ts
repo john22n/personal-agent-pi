@@ -11,6 +11,7 @@ import { startRunner } from '../src/runner.ts';
 
 const storageToken = crypto.randomUUID();
 const apiToken = crypto.randomUUID();
+const auth = { mode: 'bearer', apiToken } as const;
 const headers = { authorization: `Bearer ${apiToken}` };
 const post = { method: 'POST', headers, body: JSON.stringify({ requestId: 'demo-1' }) };
 
@@ -92,7 +93,7 @@ test(
       return placed && JSON.parse(body).method === 'conversation';
     });
     t.after(network.close);
-    const app = await startRunner(network.url, storageToken, apiToken);
+    const app = await startRunner(network.url, storageToken, auth);
     t.after(app.close);
     const endpoint = app.url + '/requests';
     assert.equal((await fetch(endpoint, { ...post, headers: {} })).status, 401);
@@ -120,7 +121,7 @@ test('a successful check in flight cannot authorize work after storage stops', {
     return false;
   });
   t.after(network.close);
-  const app = await startRunner(network.url, storageToken, apiToken);
+  const app = await startRunner(network.url, storageToken, auth);
   t.after(app.close);
   assert.equal((await fetch(app.url + '/requests', post)).status, 503);
   assert.ok(stopped);
@@ -128,7 +129,7 @@ test('a successful check in flight cannot authorize work after storage stops', {
   db = await startStorage(path, storageToken);
   stopped = undefined;
   assert.equal(await db.effectCount(), 0);
-  const replacement = await startRunner(db.url, storageToken, apiToken);
+  const replacement = await startRunner(db.url, storageToken, auth);
   t.after(replacement.close);
   assert.equal((await fetch(replacement.url + '/requests', post)).status, 200);
   assert.equal(await db.effectCount(), 1);
@@ -149,7 +150,7 @@ test('the same runner resumes uncertain work after lost admission and renewal re
     return false;
   });
   t.after(network.close);
-  const app = await startRunner(network.url, storageToken, apiToken);
+  const app = await startRunner(network.url, storageToken, auth);
   t.after(app.close);
   const endpoint = app.url + '/requests';
   assert.equal((await fetch(endpoint, post)).status, 503);
@@ -165,7 +166,7 @@ test('the same runner resumes uncertain work after lost admission and renewal re
 test('concurrent maximum-length keys and duplicate deliveries produce one effect per input', async (t) => {
   const db = await startStorage(':memory:', storageToken);
   t.after(db.close);
-  const app = await startRunner(db.url, storageToken, apiToken);
+  const app = await startRunner(db.url, storageToken, auth);
   t.after(app.close);
   const endpoint = app.url + '/requests';
   const keys = Array.from({ length: 16 }, (_, i) => String(i).padStart(64, 'x'));
@@ -189,7 +190,7 @@ test('concurrent maximum-length keys and duplicate deliveries produce one effect
 
 test('an offline store cannot be replaced by cached success', async (t) => {
   const db = await startStorage(':memory:', storageToken);
-  const app = await startRunner(db.url, storageToken, apiToken);
+  const app = await startRunner(db.url, storageToken, auth);
   t.after(app.close);
   const endpoint = app.url + '/requests';
   try {

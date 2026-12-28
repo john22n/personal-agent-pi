@@ -15,7 +15,7 @@ async function startTestOwner(t: TestContext, entry = 'worker/testing.ts') {
   const worker = await startWorker(':memory:', ownerToken, { entry, benchmarkSecret });
   t.after(worker.close);
   const apiToken = crypto.randomUUID();
-  const owner = await startRunner(worker.url, ownerToken, apiToken);
+  const owner = await startRunner(worker.url, ownerToken, { mode: 'bearer', apiToken });
   t.after(owner.close);
   const headers = { authorization: `Bearer ${apiToken}` };
   const submit = (url: string, requestId: string) => fetch(url + '/requests', {
@@ -86,7 +86,7 @@ test('mixed benchmark credentials cannot claim either store', async (t) => {
 test('testing credentials isolate benchmark submissions without replacing the owner', async (t) => {
   const { benchmarkSecret, worker, owner, apiToken, headers, submit } = await startTestOwner(t);
   assert.equal((await submit(owner.url, 'existing')).status, 200);
-  const benchmark = await startRunner(worker.url, `benchmark.${benchmarkSecret}`, apiToken);
+  const benchmark = await startRunner(worker.url, `benchmark.${benchmarkSecret}`, { mode: 'bearer', apiToken });
   t.after(benchmark.close);
   assert.equal((await fetch(benchmark.url + '/requests/existing', { headers })).status, 404);
   assert.equal((await submit(benchmark.url, 'sample')).status, 200);

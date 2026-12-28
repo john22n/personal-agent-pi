@@ -3,18 +3,22 @@ import { once } from 'node:events';
 import { authorized, encode, HttpError } from './wire.ts';
 export { body, HttpError } from './wire.ts';
 
+export function bearerVerifier(token: string) {
+  if (!token?.trim()) throw new Error('Bearer token required');
+  return (req: IncomingMessage) => authorized(req.headers.authorization, token);
+}
+
 export async function serve(
-  token: string,
+  verify: (req: IncomingMessage) => boolean | Promise<boolean>,
   handle: (req: IncomingMessage) => Promise<unknown>,
   port = 0,
   host = '127.0.0.1',
 ) {
-  if (!token?.trim()) throw new Error('Bearer token required');
   const server = createServer({ requestTimeout: 10000 }, async (req, res) => {
     res.setHeader('content-type', 'application/json');
     res.setHeader('cache-control', 'no-store');
     try {
-      if (!authorized(req.headers.authorization, token)) throw new HttpError(401);
+      if (!await verify(req)) throw new HttpError(401);
       const result = await handle(req);
       if (result instanceof Response) {
         res.setHeader('content-type', result.headers.get('content-type')!);

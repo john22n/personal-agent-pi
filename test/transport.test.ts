@@ -5,7 +5,7 @@ import { createSession, type EntryId, ROOT_CONVERSATION_ID as id, StorageRequest
 import { startStorage } from './backend.ts';
 import { connect } from '../src/remote.ts';
 import { proxy } from './proxy.ts';
-import { body, serve } from '../src/http.ts';
+import { bearerVerifier, body, serve } from '../src/http.ts';
 
 test('only authenticated ownership transfer fences an earlier runner', async (t) => {
   const token = crypto.randomUUID();
@@ -157,7 +157,7 @@ test('oversize calls fail before any batch is stored; concurrent scans never see
 
 test('a mismatched receipt never signals durability', async (t) => {
   const token = crypto.randomUUID();
-  const broken = await serve(token, async (req) => {
+  const broken = await serve(bearerVerifier(token), async (req) => {
     const rpc = await body(req, 4096);
     if (rpc.method === 'claim') return { value: crypto.randomUUID() };
     return { value: { batchId: crypto.randomUUID(), kind: 'stored', stored: 1, seqs: [1] } };

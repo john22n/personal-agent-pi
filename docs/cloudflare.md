@@ -12,7 +12,7 @@ Before enabling the endpoint, confirm a Worker-level Access **Service Auth** pol
 
 ## One application image
 
-Stage a trusted frontend build as `public/index.html` and flat `public/assets/*.js` and `public/assets/*.css` files before `docker build -t pi-local .`. Keep `public/.gitignore` in the staging directory. The image works without a build: `/` returns 404 after authentication. A build must contain only public assets, no symlinks, credentials or private configuration. Source maps and environment files are excluded from the build context. The runner serves `/`, `/assets/…` and `/requests` on one port behind the same API authentication check. Never put a bearer token into the frontend. Browser identity and the UI itself are separate work.
+Stage a trusted frontend build as `public/index.html` and flat `public/assets/*.js` and `public/assets/*.css` files before `docker build -t pi-local .`. Keep `public/.gitignore` in the staging directory. The image works without a build: `/` returns 404 after authentication. A build must contain only public assets, no symlinks, credentials or private configuration. Source maps and environment files are excluded from the build context. The runner serves `/`, `/assets/…` and `/requests` on one port behind the same authentication check. Never put a bearer token into the frontend.
 
 For a private test the runner needs `STORAGE_URL` (HTTPS origin only), `STORAGE_TOKEN`, `CF_ACCESS_CLIENT_ID`, `CF_ACCESS_CLIENT_SECRET` and a separate `API_TOKEN` injected at runtime. The Worker needs only `STORAGE_TOKEN` as a runtime secret. Never put these values in build variables. The runner needs no volume. Do not run the development storage command on the VPS, publish a port to the Internet, or use the hosted store as a fallback for local tests.
 
@@ -21,9 +21,28 @@ For a private test the runner needs `STORAGE_URL` (HTTPS origin only), `STORAGE_
 The [Compose template](../deploy/compose.yaml) uses one preloaded image, no persistent volume and no automatic restart. A new runner takes storage ownership on startup. Stop the old runner before starting a replacement, including during rollback. Never point a rehearsal at a live store.
 
 1. Before an approved rollout, check Docker access, current container limits, available memory and whether the host port in Compose is free. Build outside the VPS. Set `PI_IMAGE` to the reviewed local image tag and supply the five runtime values above through a private environment outside the checkout. Validate with `docker compose -f deploy/compose.yaml config --quiet`. Keep `--quiet` because rendered configuration contains secrets.
-2. After deployment approval, start only the runner with `docker compose -f deploy/compose.yaml up -d runner`. Use the isolated store required by the hosted verification below. Check that unauthenticated requests receive 401 and an authorized synthetic submission can be retrieved. To stop, run `docker compose -f deploy/compose.yaml down` with the same environment. Retain the previous image for rollback.
+2. After deployment approval, start only the runner with `docker compose -f deploy/compose.yaml up -d runner`. Use the isolated store required by the hosted verification below. In private bearer mode, check that a request without the bearer receives 401 and an authorized synthetic submission can be retrieved. To stop, run `docker compose -f deploy/compose.yaml down` with the same environment. Retain the previous image for rollback.
 3. Run [sh deploy/upstream.sh](../deploy/upstream.sh) in the same environment after startup and whenever the binding changes. It prints the `pi_runner` upstream from Docker's active loopback binding. Stage successful output in the Nginx `http` context, outside any `server` block. Never overwrite a working include on failure.
-4. The [Nginx locations](../deploy/runner.locations.conf) belong only in a dedicated virtual host. They translate `/api/requests` and `/api/requests/<id>` to the runner's `/requests` routes and preserve the API bearer check. They do not authenticate browsers. Keep the host offline until a UI build, owner-only Access with MFA, origin protection and a server-side identity check are ready. Do not trust a client-supplied identity header or inject an unconditional bearer. Before any separately approved cutover, validate Nginx configuration, verify direct-origin and unauthorized requests fail, and check the existing site remains unchanged.
+4. Keep bearer tests on loopback. The [Nginx locations](../deploy/runner.locations.conf) are for browser mode only. They translate `/api/requests` and `/api/requests/<id>` to the runner's `/requests` routes, preserve Host, Origin and the signed Access assertion, and remove Authorization and cookies.
+
+## Owner browser access
+
+Cloudflare Access handles [passkey enrollment and login](https://developers.cloudflare.com/cloudflare-one/integrations/identity-providers/passkeys/). The runner verifies identity, not the login method. After separate approval, protect the entire dedicated hostname with one self-hosted Access application, allow only the exact owner email, disable all other login methods and exclude bypass or service policies. Protect the enrollment mailbox: Access can send a verification code when enrolling a new passkey. Register a backup authenticator. Keep storage on its own Service Auth application and audience.
+
+For browser mode, keep the storage settings above and **unset** `API_TOKEN`. Supply these four private runtime values together instead:
+
+- `BROWSER_ISSUER`: the team issuer, such as `https://team.cloudflareaccess.com`, without a trailing slash.
+- `BROWSER_AUDIENCE`: the browser application's AUD tag.
+- `BROWSER_OWNER_EMAIL`: the exact email in the owner's signed identity.
+- `BROWSER_ORIGIN`: the canonical HTTPS origin without a path or trailing slash, such as `https://app.example.invalid`.
+
+Compose passes through the selected settings. The runner checks the mode before claiming storage, including when Compose configuration validation succeeds. Never run both modes against the same store at once. Use only a loopback Nginx listener behind a separately approved Tunnel, preserve the public Host and keep the runner port private. A copied valid assertion could be replayed directly until expiry if the origin were exposed. Do not log assertions or cookies.
+
+In browser mode the runner checks the request headers first. A wrong `Host`, a foreign `Origin` or a mutation without `Origin` returns 403. A `GET /` with the configured host and no assertion returns 401. Cloudflare may redirect a browser to sign in before the request reaches the runner.
+
+`npm run check` uses synthetic signed tokens and a local key set. It tests each HTTP request, including keep-alive and reconnect. There are no stream or socket endpoints; require session expiry and revocation handling before adding any. Local tests cannot verify Cloudflare login or revocation.
+
+For a separately approved private smoke check, validate Nginx and confirm the existing site is unchanged. Check anonymous, wrong-account and direct-origin denial before entering synthetic data. Sign in on two devices, submit a synthetic request on one and read the same ID on the other. Test expiry on a reused connection and reconnect, accounting for Access session renewal. Visit `/cdn-cgi/access/logout` at the edge, allow for [revocation propagation](https://developers.cloudflare.com/cloudflare-one/access-controls/access-settings/session-management/) across Access applications, then verify protected reads and writes require fresh authentication. Do not record tokens or personal data.
 
 ### Local sizing baseline
 
@@ -81,7 +100,7 @@ Only `worker/testing.ts` supports a second object in the test namespace. It reus
 
 Before a test release, run `node deploy/check-test-credentials.ts` locally with the current test owner's secret in `TEST_STORAGE_TOKEN`. Include `BENCHMARK_STORAGE_TOKEN` when available to check for reuse. Stop on failure. This checks local values without contacting Cloudflare; confirm they correspond to the intended test deployment. Dry-run `npx wrangler deploy worker/testing.ts --dry-run` and confirm the existing binding. Verify the private target and Access policy before deployment. Obtain separate approvals for deployment and provisioning a fresh independent benchmark secret.
 
-Run `node test/workload.ts --test-worker` only with approval, the testing `STORAGE_URL`, its Access pair and the raw `BENCHMARK_STORAGE_TOKEN`. Stage both `test/workload.ts` and `test/benchmark-auth.ts` together when using the runner image. The command prefixes the bearer itself. Both remote modes reject environments containing both `STORAGE_TOKEN` and `BENCHMARK_STORAGE_TOKEN`, even if one is empty. Never use `--disposable-store` with the shared Worker's owner token: that credential alone can still claim the recovery object.
+Run `node test/workload.ts --test-worker` only with approval, the testing `STORAGE_URL`, its Access pair and the raw `BENCHMARK_STORAGE_TOKEN`. Stage `test/workload.ts` and `test/benchmark-auth.ts` from the same revision as the runner image because the workload calls the runner's internal startup interface. The command prefixes the bearer itself. Both remote modes reject environments containing both `STORAGE_TOKEN` and `BENCHMARK_STORAGE_TOKEN`, even if one is empty. Never use `--disposable-store` with the shared Worker's owner token: that credential alone can still claim the recovery object.
 
 The fixed `benchmark` object persists between runs. Confirm it is unused before the first run; never assume a retry starts fresh. Keep owner traffic idle during measurement because namespace totals include both objects. Do not reset either object without approval.
 

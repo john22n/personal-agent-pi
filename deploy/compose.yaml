@@ -18,4 +18,9 @@ services:
       STORAGE_TOKEN: ${STORAGE_TOKEN:?Missing storage token}
       CF_ACCESS_CLIENT_ID: ${CF_ACCESS_CLIENT_ID:?Missing Access client ID}
       CF_ACCESS_CLIENT_SECRET: ${CF_ACCESS_CLIENT_SECRET:?Missing Access client secret}
-      API_TOKEN: ${API_TOKEN:?Missing runner API token}
+      # Pass through only configured values. The runner rejects missing or mixed modes.
+      API_TOKEN:
+      BROWSER_ISSUER:
+      BROWSER_AUDIENCE:
+      BROWSER_OWNER_EMAIL:
+      BROWSER_ORIGIN:

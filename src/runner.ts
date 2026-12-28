@@ -5,6 +5,7 @@ import { createRegistry, Harness, ROOT_CONVERSATION_ID } from '@earendil-works/p
 import { readFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { body, HttpError, serve } from './http.ts';
+import { authFromEnv, createRunnerVerifier, type RunnerAuthSettings } from './access.ts';
 import { connect, type RunnerOwnership } from './remote.ts';
 
 function validRequestId(value: unknown): value is string {
@@ -44,12 +45,11 @@ async function openSession(url: string, token: string, owner: RunnerOwnership) {
 export async function startRunner(
   storageUrl: string,
   storageToken: string,
-  apiToken: string,
+  settings: RunnerAuthSettings,
   port?: number,
   host?: string,
 ) {
-  if (!apiToken?.trim() || !storageToken?.trim() || apiToken === storageToken)
-    throw new Error('Distinct API and storage tokens required');
+  const verify = createRunnerVerifier(settings, storageToken);
   const owner: RunnerOwnership = {};
   const stop = new AbortController();
   let active: Awaited<ReturnType<typeof openSession>> | undefined = await openSession(storageUrl, storageToken, owner);
@@ -78,7 +78,7 @@ export async function startRunner(
   let queued = 0;
 
   const service = await serve(
-    apiToken,
+    verify,
     async (req) => {
       if (req.method === 'GET' && req.url && (req.url === '/' || /^\/assets\/[\w.-]+\.(css|js)$/.test(req.url))) {
         const file = req.url === '/' ? '/index.html' : req.url;
@@ -140,7 +140,7 @@ if (import.meta.main) {
   const runner = await startRunner(
     process.env.STORAGE_URL ?? 'http://127.0.0.1:8787',
     process.env.STORAGE_TOKEN!,
-    process.env.API_TOKEN!,
+    authFromEnv(process.env),
     Number(process.env.PORT ?? 3000),
     process.env.HOST,
   );

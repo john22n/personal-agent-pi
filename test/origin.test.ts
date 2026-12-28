@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import test from 'node:test';
+import { stageAssets } from './assets.ts';
+import { authFromEnv } from '../src/access.ts';
 import { connect } from '../src/remote.ts';
 import { startStorage } from '../src/storage.ts';
 import { startRunner } from '../src/runner.ts';
@@ -51,22 +52,12 @@ test('remote storage requires both Access headers on every call and never sends 
 });
 
 test('the runner protects compiled assets and requests on one origin', async (t) => {
-  const dir = await mkdtemp('test-assets-');
-  const cwd = process.cwd();
-  t.after(async () => {
-    process.chdir(cwd);
-    await rm(dir, { recursive: true });
-  });
-  process.chdir(dir);
-  await mkdir('public/assets', { recursive: true });
-  await writeFile('public/index.html', '<script src="/assets/app.js"></script>');
-  await writeFile('public/assets/app.js', '/* synthetic bundle */');
-  await writeFile('public/assets/app.js.map', '{}');
+  await stageAssets(t);
   const storageToken = crypto.randomUUID();
   const apiToken = crypto.randomUUID();
   const db = await startStorage(':memory:', storageToken);
   t.after(db.close);
-  const app = await startRunner(db.url, storageToken, apiToken);
+  const app = await startRunner(db.url, storageToken, authFromEnv({ API_TOKEN: apiToken }));
   t.after(app.close);
   const headers = { authorization: `Bearer ${apiToken}` };
   for (const path of ['/', '/assets/app.js', '/requests/example']) {

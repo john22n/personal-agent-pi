@@ -1,12 +1,12 @@
 import { openNodeSqliteDatabase } from '@earendil-works/pi-durable/storage/sqlite/node';
-import { body, HttpError, serve } from './http.ts';
+import { bearerVerifier, body, HttpError, serve } from './http.ts';
 import { requestLimit } from './protocol.ts';
 import { openSyntheticStore } from './synthetic.ts';
 
 export async function startStorage(path: string, token: string, port?: number, host?: string) {
   const protocol = await openSyntheticStore(await openNodeSqliteDatabase(path));
   const service = await serve(
-    token,
+    bearerVerifier(token),
     async (req) => {
       if (req.method !== 'POST' || req.url !== '/v1/storage') throw new HttpError(404);
       return protocol.handle(await body(req, requestLimit));

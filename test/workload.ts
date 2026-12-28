@@ -49,7 +49,7 @@ subscribe('undici:request:trailers', (message) => {
 const apiToken = crypto.randomUUID();
 console.log(`Started ${mode} at ${new Date().toISOString()}`);
 const runnerStart = performance.now();
-const app = await startRunner(url, token, apiToken);
+const app = await startRunner(url, token, { mode: 'bearer', apiToken });
 const startupAttempts = attempts;
 console.log(`Runner startup: ${(performance.now() - runnerStart).toFixed(2)} ms, ${startupAttempts} storage attempts`);
 let afterStartup, afterSubmissions;
