@@ -6,6 +6,7 @@
     "node": "26.15.1"
   },
   "scripts": {
+    "build:verify": "esbuild verification/app.tsx --bundle --minify --outfile=public/assets/verify.js && cp verification/index.html public/index.html",
     "check": "tsc && node --test test/*.test.ts && npm run test:worker",
     "test:worker": "tsc -p worker && TEST_STORAGE=worker node --test test/conformance.test.ts test/runner.test.ts test/transport.test.ts test/worker.cases.ts",
     "benchmark": "node benchmark.ts",
@@ -21,8 +22,13 @@
   "devDependencies": {
     "@cloudflare/workers-types": "5.20261223.1",
     "@types/node": "26.6.12",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
     "esbuild": "0.28.2",
+    "lucide-react": "1.96.0",
     "miniflare": "5.20261217.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
     "typescript": "7.1.2",
     "wrangler": "4.177.0"
   }

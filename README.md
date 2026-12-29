@@ -2,7 +2,9 @@
 
 This experiment tests whether Pi Durable can recover a synthetic request after the application runner disappears. The runner talks to a separate storage service. Only that service owns the database. Keep the application isolated and use synthetic inputs only.
 
-The runner verifies [Cloudflare Access browser identities](docs/cloudflare.md#owner-browser-access) locally with signed test assertions. Cloudflare handles passkey sign-in. A frontend build and a separately approved private check are still needed to verify sign-in on real devices.
+The runner verifies [Cloudflare Access browser identities](docs/cloudflare.md#owner-browser-access) locally with signed test assertions. Cloudflare handles passkey sign-in. Real-device verification requires a separately approved private check.
+
+Run `npm run build:verify` after installing dependencies to stage the verification page in `public/` before building the image. This replaces `public/index.html`. Use the browser-mode runner behind the documented same-origin proxy: the page calls `/api/requests` and sends sign-out to Cloudflare Access. It has no standalone login or embedded credentials. Create a synthetic request on one device, enter its code on the other and compare the submission numbers. The code identifies the request and grants no access by itself.
 
 ## Run the checks
 

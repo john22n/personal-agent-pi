@@ -1,6 +1,7 @@
 {
   "exclude": ["worker"],
   "compilerOptions": {
+    "jsx": "react-jsx",
     "module": "nodenext",
     "target": "esnext",
     "strict": true,
