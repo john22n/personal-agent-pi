@@ -1,0 +1,30 @@
+# Automatic runner releases
+
+Pull requests run the same checks as `main` without publishing anything. GitHub Actions runs the Node and Worker suites, Go vet and race tests, and release tests. It builds the workspace, builds Docker once, and replaces both disposable containers to verify recovery. Only a successful push to `main` qualifies for production. The public repository's seven-day Actions artifacts contain the runner image and image ID, never production configuration.
+
+Developers use the Node version in `.node-version`, Go 1.27.5 and Python 3.11+. Run `npm ci` to install Husky, or `npm ci --ignore-scripts` followed by `npm run prepare` when install scripts are disabled. The hook formats staged files, checks release logic, runs the application suites and checks Go. CI additionally requires Docker. Protect `main` and restrict changes to the workflow: anyone who can land code there can change the runner that receives production credentials.
+
+## Protect main before enabling releases
+
+Under GitHub Settings → Rules → Rulesets, import `deploy/main-ruleset.json` and save it as **Active** with no bypass actors. Alternatively, an administrator can run `gh api --method POST repos/{owner}/{repo}/rulesets --input deploy/main-ruleset.json` from the checkout once. The rules block deletion and force pushes, require a pull request with no second reviewer, and require the up-to-date `verify` check from GitHub Actions. Introduce the workflow via pull request. Only enable deployment after a protected merge and successful main build.
+
+The VPS checks the effective branch rules before loading an image and again before switching. Missing rules or an API failure block deployment. The effective rules endpoint does not establish who can bypass them or whether an older commit followed them. Keep the bypass list empty and limit write access to trusted maintainers: a writer can propose changes to the workflow itself. Update the Dockerfile digest alongside each Node version after verifying the official multi-platform image index.
+
+## One-time host setup
+
+This is an upgrade for the existing pinned browser installation, not a generic Docker host installer. Keep the host's reviewed private cutover library and boot configuration outside Git. Never install a root helper from a downloaded build artifact.
+
+1. Verify the current runner, boot guard, Tunnel and loopback proxy are healthy. Install the reviewed `deploy/runner.locations.conf` in the existing loopback server, test Nginx, then reload it. Keep a backup. Confirm the schedules and scores routes reach the runner before enabling polling.
+2. Create `/etc/pi-release` owned by root, mode 0700. Install the reviewed `deploy/release.py` and the already installed private cutover library as `release.py` and `host.py`, respectively, owned by root, mode 0600. The library provides the original isolation checks, credential allowlist, health probes and atomic boot pin writes. Do not invoke its one-time switch command.
+3. In that directory put `owner/repo` in `repository` and a single-repository fine-grained GitHub token in `token` (Actions read and Contents read only; both files root-owned 0600). Enter the token through a hidden prompt. No SSH key, personal credentials or Docker socket goes to Actions.
+4. Install the two `deploy/pi-release.*` systemd units in `/etc/systemd/system`, mode 0644. Run `systemd-analyze verify` on both and `systemctl daemon-reload`. Starting the service or enabling the timer can immediately replace the live runner. Only after production authorization run `systemctl enable --now pi-release.timer`.
+
+## Operating the timer
+
+Every two minutes the VPS checks the current main SHA and the matching successful push run. It verifies the artifact digest, image ID and revision, then rechecks main before cutover. There is a short interruption: the previous runner must stop before the replacement claims the owner store. After origin, authentication, Tunnel and site probes pass, the host updates the boot guard and container pin. CI success means the artifact is available; confirm the live SHA in `/var/lib/pi-release/deployed` and inspect `journalctl -u pi-release.service` on the VPS.
+
+To pause, disable the timer with `systemctl disable --now pi-release.timer` and let any running release finish. A failed health check restores the previous runner and blocks retries. A Docker start/stop timeout or interrupted switch requires manual inspection. Keep the timer disabled; inspect the pinned ID, `previous.id`, `previous.guard`, `attempt` and both container states before restoring the known-good guard and pin. Never start two runners against the same owner store. Verify recovery and fix or revert the bad commit before clearing `attempt`.
+
+Monitor disk space and token expiry. Stopped containers retain credentials. After a successful switch the helper removes only stopped containers in its root-owned `containers.json` inventory, preserving the active runner, its predecessor and the rollback guard's predecessor. It removes their retired images only when no container uses them and they have no repository tags or digests. A failed switch retains the candidate for inspection. Legacy containers remain outside automatic cleanup. Never run a global Docker prune on this host.
+
+The runner image includes the web UI. The separate Cloudflare storage Worker, score service, proxy configuration, credentials and migrations remain independently managed. A runner rollback cannot undo data writes or external actions.

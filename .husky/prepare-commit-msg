@@ -1,0 +1,6 @@
+hooks=$(git config --global --path --get core.hooksPath || true)
+case "$hooks" in
+  /*) if [ -x "$hooks/prepare-commit-msg" ] && [ ! "$hooks/prepare-commit-msg" -ef "$0" ]; then
+        exec "$hooks/prepare-commit-msg" "$@"
+      fi ;;
+esac
