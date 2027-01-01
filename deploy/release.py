@@ -11,7 +11,6 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from typing import NamedTuple
 import zipfile
 
 
@@ -19,20 +18,7 @@ ROOT = Path('/etc/pi-release')
 STATE = Path('/var/lib/pi-release')
 WORKFLOW = 'production.yml'
 MAX_BYTES = 300 * 1024 * 1024
-SOCKET_DIR = '/run/pi-scores'
-SOCKET = SOCKET_DIR + '/api.sock'
-
-
-class ContainerSpec(NamedTuple):
-    id_file: str
-    user: str
-    memory: int
-    cpu: float
-    readonly_socket: bool
-
-
-ROLES = {'runner': ContainerSpec('image.id', 'node', 256, 0.75, True),
-         'scores': ContainerSpec('scores.id', '1000:1000', 64, 0.25, False)}
+IMAGE_IDS = {'runner': 'image.id', 'scores': 'scores.id'}
 
 
 def require(condition, message):
@@ -98,11 +84,10 @@ def download(artifact, folder):
                 'Artifact checksum mismatch')
     images = {}
     with zipfile.ZipFile(archive) as z:
-        expected = [name for role, spec in ROLES.items() for name in (spec.id_file, role + '.tar.gz')]
+        expected = [name for role, id_file in IMAGE_IDS.items() for name in (id_file, role + '.tar.gz')]
         require(sorted(z.namelist()) == sorted(expected) and sum(f.file_size for f in z.infolist()) <= MAX_BYTES,
                 'Unexpected release contents')
-        for role, spec in ROLES.items():
-            id_file = spec.id_file
+        for role, id_file in IMAGE_IDS.items():
             require(z.getinfo(id_file).file_size < 100, 'Oversized image ID')
             image = z.read(id_file).decode().strip()
             require(re.fullmatch('sha256:[a-f0-9]{64}', image), 'Invalid image ID')
@@ -133,43 +118,6 @@ def load_image(host, archive, published):
     raise RuntimeError('Loaded manifest missing from release')
 
 
-def create_container(host, project, role, image, env):
-    spec = ROLES[role]
-    runner = role == 'runner'
-    mount = f'type=volume,src={project},dst={SOCKET_DIR},volume-nocopy'
-    if spec.readonly_socket:
-        mount += ',readonly'
-    memory, cpu = spec.memory, spec.cpu
-    options = ['--label', 'com.docker.compose.project=' + project, '--publish=127.0.0.1:3100:3000'] if runner else []
-    name = project + '-' + role + '-1'
-    data = ''.join(k + '=' + v + '\n' for k, v in env.items()).encode()
-    cid = host.docker('create', '--pull=never', '--name', name, '--label', 'com.docker.compose.service=' + role,
-                      '--restart=no', '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges:true',
-                      f'--memory={memory}m', f'--memory-swap={memory}m', f'--cpus={cpu}', '--mount', mount,
-                      *options, '--env-file=/dev/stdin', image, data=data)
-    require(re.fullmatch('[0-9a-f]{64}', cid), 'Invalid container ID')
-    item = host.inspect(cid)
-    host_config = item['HostConfig']
-    actual = host.profile(item)
-    volume, = item['Mounts']
-    require(item['State']['Status'] == 'created' and item['Image'] == image and item['Name'] == '/' + name
-            and item['Config']['User'] == spec.user and not host_config['Privileged'] and host_config['ReadonlyRootfs']
-            and not host_config['CapAdd'] and host_config['CapDrop'] in (['CAP_ALL'], ['ALL'])
-            and not host_config['PublishAllPorts'] and host_config['RestartPolicy']['Name'] in ('', 'no')
-            and host_config['SecurityOpt'] in (['no-new-privileges'], ['no-new-privileges:true'])
-            and host_config['Memory'] == host_config['MemorySwap'] == memory * 2**20
-            and host_config['NanoCpus'] == cpu * 10**9 and volume['Type'] == 'volume' and volume['Name'] == project
-            and volume['Destination'] == SOCKET_DIR and volume['RW'] != spec.readonly_socket
-            and all(actual.get(k) == v for k, v in env.items()), 'Candidate isolation mismatch')
-    if runner:
-        require(host_config['PortBindings'] == {'3000/tcp': [{'HostIp': '127.0.0.1', 'HostPort': '3100'}]}
-                and 'STATPAD_API_KEY' not in actual, 'Invalid runner configuration')
-    else:
-        require(not host_config['PortBindings'] and not (set(actual) & {*host.FIELDS, 'OPENAI_API_KEY'}),
-                'Invalid scores configuration')
-    return cid
-
-
 def switch(host, sha, images):
     # The installed host module owns credentials, origin probes and boot policy.
     original = host.read(host.GUARD)
@@ -177,16 +125,8 @@ def switch(host, sha, images):
     old = pin.decode().strip()
     guard = host.guard(original)
     host.healthy(guard, old, True)
-    paired_guard = host.score_guard(original, SOCKET_DIR)
+    paired_guard = host.score_guard(original, host.SOCKET_DIR)
     current = host.inspect(old)
-    settings = host.profile(current)
-    env = {k: settings[k] for k in [*host.FIELDS, 'HOST', 'PORT', 'CHAT_ENABLED', 'OPENAI_API_KEY']}
-    env['SCORES_SOCKET'] = SOCKET
-    key = host.read(ROOT / 'statpad', mode=0o600).decode().strip()
-    require(re.fullmatch(r'[!-~]+', key), 'Invalid Statpad credential')
-    scores_env = {'STATPAD_API_KEY': key, 'SCORES_SOCKET': SOCKET, 'SCORES_TIMEZONE': 'America/New_York'}
-    require(env['CHAT_ENABLED'] == '1' and all(v and '\n' not in v and '\r' not in v for v in env.values()),
-            'Invalid runner settings')
     project = 'pi-release-' + sha + '-' + old[:12]
     require(not guard['project_id'](project), 'Candidate already exists')
     require_protection()
@@ -202,12 +142,9 @@ def switch(host, sha, images):
         previous = host.inspect(previous_scores)
         require(previous['Image'] == managed[previous_scores] and
                 previous['Name'] == '/' + guard['PROJECT'] + '-scores-1', 'Previous scores container changed')
-    require(project not in host.docker('volume', 'ls', '-q').splitlines(), 'Socket volume exists')
+    settings = host.pair_settings(project, current, ROOT / 'statpad')
     host.write(STATE / 'attempt', sha.encode())
-    host.docker('volume', 'create', '--driver=local', '--opt=type=tmpfs', '--opt=device=tmpfs',
-                '--opt=o=size=1m,uid=1000,gid=1000,mode=0700,nosuid,nodev,noexec', project)
-    scores = create_container(host, project, 'scores', images['scores'], scores_env)
-    cid = create_container(host, project, 'runner', images['runner'], env)
+    cid, scores = host.create_pair(project, images, settings)
     candidates = {cid: images['runner'], scores: images['scores']}
     updated = next_guard(paired_guard, guard, current, images['runner'], project, scores)
     new_guard = host.guard(updated)
@@ -279,7 +216,7 @@ def retire(host, managed, keep):
         require(container['Image'] == managed[item] and container['State']['Status'] in ('exited', 'created'),
                 'Retired container changed or not stopped: ' + item)
         for mount in container.get('Mounts', []):
-            require(mount['Type'] == 'volume' and mount['Destination'] == SOCKET_DIR and
+            require(mount['Type'] == 'volume' and mount['Destination'] == host.SOCKET_DIR and
                     re.fullmatch(r'pi-release-(?:[a-f0-9]{40}|[a-f0-9]{64})-[a-f0-9]{12}', mount['Name']),
                     'Unknown release volume')
             volumes.add(mount['Name'])
@@ -357,7 +294,7 @@ def main():
             cfg = info['Config']
             require(info['Id'] == image and cfg['Labels']['org.opencontainers.image.revision'] == sha
                     and cfg['Labels']['org.opencontainers.image.role'] == role
-                    and cfg['User'] == ROLES[role].user and not cfg.get('Volumes'), 'Image mismatch')
+                    and cfg['User'] == host.ROLES[role].user and not cfg.get('Volumes'), 'Image mismatch')
             images[role] = image
         switch(host, sha, images)
 

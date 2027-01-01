@@ -21,7 +21,9 @@ This is an upgrade for the existing pinned browser installation, not a generic D
 
 ## Upgrade a runner-only installation
 
-Keep the timer disabled and wait for any release to finish. Back up both installed helpers. Install the private `host.py` revision with `score_guard(source, socket_dir)` support and the reviewed `deploy/release.py` with the same ownership and permissions. The private adapter must require the exact read-only socket volume, preserve runner-only rollback, and recover only the pinned scores ID after the runner passes its boot checks. A missing or failed scores process must not block Chat recovery. Keep the systemd units. The old helper rejects paired artifacts, and the new one rejects runner-only artifacts.
+Keep the timer disabled and wait for any release to finish. Back up both installed helpers. Install the paired private `host.py` adapter and the reviewed `deploy/release.py` with the same ownership and permissions. Keep the systemd units. The old helper rejects paired artifacts, and the new one rejects runner-only artifacts.
+
+The host adapter owns each role's user, resource limits, credentials and socket permissions. `pair_settings` validates the current configuration before the release records an attempt. `create_pair` creates and inspects both stopped containers and returns the runner and scores IDs only after isolation checks pass. `score_guard` requires the exact read-only socket volume, preserves runner-only rollback, and recovers only the pinned scores ID after the runner passes its boot checks. A missing or failed scores process must not block Chat recovery.
 
 Store the single-line Statpad key using hidden input in `/etc/pi-release/statpad` (root-owned, mode 0600). Only the Go container receives it, via standard input to Docker. Never include it in Actions, the runner or a command line.
 
