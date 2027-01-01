@@ -65,7 +65,7 @@ async function setup(t: TestContext, chatFetch?: typeof fetch) {
   return device;
 }
 
-async function ownerClient(device: Awaited<ReturnType<typeof setup>>, path: '/workspace' | '/chat') {
+async function ownerClient(device: Awaited<ReturnType<typeof setup>>, path: '/workspace' | '/chat' | '/memory') {
   const send = device();
   const headers = { [assertion]: await sign(), origin };
   return async (input?: unknown, expected: number | 'raw' = 200) => {
@@ -401,6 +401,83 @@ test('Chat requires owner access, same-origin mutations and explicit activation'
   assert.equal((await send('/chat', { ...owner, origin }, JSON.stringify({
     requestId: crypto.randomUUID(), text: 'Hello',
   }))).status, 503);
+});
+
+test('Memory shares explicit changes across devices and rejects stale retries even after forget', async t => {
+  const device = await setup(t);
+  const first = await ownerClient(device, '/memory');
+  const second = await ownerClient(device, '/memory');
+  const id = crypto.randomUUID();
+  const add = { action: 'add', id, revision: 0, text: '  Use lists  ' };
+  const saved = { revision: 1, preferences: [{ id, text: 'Use lists' }] };
+  assert.deepEqual(await first(add), saved);
+  await device.restart();
+  assert.deepEqual(await second(), saved);
+  const edit = { action: 'edit', id, revision: 1, text: 'Use tables' };
+  const edited = { revision: 2, preferences: [{ id, text: 'Use tables' }] };
+  assert.deepEqual(await second(edit), edited);
+  assert.deepEqual(await first({ ...add, id: crypto.randomUUID(), revision: 1 }, 409), edited);
+  await device.restart();
+  assert.deepEqual(await first(), edited);
+  const forget = { action: 'forget', id, revision: 2 };
+  const empty = { revision: 3, preferences: [] };
+  assert.deepEqual(await first(forget), empty);
+  await device.restart();
+  for (const retry of [add, edit, forget]) assert.deepEqual(await second(retry, 409), empty);
+  assert.deepEqual(await second(), empty);
+});
+
+test('Memory rejects ambiguous or invalid changes without writing', async t => {
+  const save = await ownerClient(await setup(t), '/memory');
+  const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const add = { id, action: 'add', revision: 0, text: 'Use lists' };
+  for (const fields of [{ id: id.toUpperCase() }, { id: id.replace('4', '5') }, { action: 'edit' },
+    { action: 'replace' }, { extra: true }, { text: '   ' }, { text: null }, { text: 'x'.repeat(501) },
+    { revision: -1 }, { revision: 0.5 }, { revision: undefined }]) await save({ ...add, ...fields }, 400);
+  const saved = await save(add);
+  await save({ ...add, revision: 1 }, 400);
+  await save({ ...add, action: 'forget', revision: 1 }, 400);
+  await save({ action: 'forget', id: crypto.randomUUID(), revision: 1 }, 400);
+  assert.deepEqual(await save(), saved);
+});
+
+test('Memory allows 100 preferences and still supports edit and forget at capacity', async t => {
+  const device = await setup(t);
+  const save = await ownerClient(device, '/memory');
+  const text = 'x'.repeat(500);
+  const preferences = Array.from({ length: 100 }, () => ({ id: crypto.randomUUID(), text }));
+  for (const [revision, item] of preferences.entries()) {
+    await save({ action: 'add', revision, id: item.id, text: ` ${text} ` });
+  }
+  await save({ action: 'add', revision: 100, id: crypto.randomUUID(), text }, 400);
+  await device.restart();
+  assert.deepEqual(await save(), { revision: 100, preferences });
+  await save({ action: 'edit', revision: 100, id: preferences[1].id, text: 'Updated' });
+  const latest = await save({ action: 'forget', revision: 101, id: preferences[0].id });
+  assert.deepEqual(latest, { revision: 102, preferences: [{ ...preferences[1], text: 'Updated' }, ...preferences.slice(2)] });
+});
+
+test('Memory is unavailable in private bearer mode', async t => {
+  const db = await startStorage(':memory:', storageToken);
+  t.after(db.close);
+  const apiToken = crypto.randomUUID();
+  const app = await startRunner(db.url, storageToken, { mode: 'bearer', apiToken });
+  t.after(app.close);
+  const headers = { authorization: `Bearer ${apiToken}` };
+  for (const method of ['GET', 'POST']) {
+    assert.equal((await fetch(app.url + '/memory', { method, headers })).status, 404);
+  }
+});
+
+test('Memory requires the signed owner and same-origin writes', async t => {
+  const send = (await setup(t))();
+  const owner = { [assertion]: await sign() };
+  assert.equal((await send('/memory', {})).status, 401);
+  assert.equal((await send('/memory', { [assertion]: await sign({ email: 'other@example.invalid' }), origin }, '{}')).status, 401);
+  assert.equal((await send('/memory', owner, '{}')).status, 403);
+  const read = await send('/memory', owner);
+  assert.equal(read.status, 200);
+  assert.deepEqual(JSON.parse(read.text), { revision: 0, preferences: [] });
 });
 
 test('only the signed owner can open the empty workspace and mutations require Origin', async (t) => {

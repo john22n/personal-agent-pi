@@ -8,6 +8,7 @@ import { body, HttpError, serve } from './http.ts';
 import { authFromEnv, createRunnerVerifier, type RunnerAuthSettings } from './access.ts';
 import { connect, type RunnerOwnership } from './remote.ts';
 import { saveWorkspace, workspace } from './workspace.ts';
+import { memory, saveMemory } from './memory.ts';
 import { chatProvider, type ChatConfig } from './chat-provider.ts';
 import { openChat } from './chat.ts';
 import { taskTool, workspaceExtension } from './chat-approval.ts';
@@ -121,6 +122,10 @@ export async function startRunner(
       const { root, storage } = session;
       const isWorkspace = settings.mode === 'browser' && req.url === '/workspace';
       const isChat = settings.mode === 'browser' && req.url === '/chat';
+      const isMemory = settings.mode === 'browser' && req.url === '/memory';
+      if (isMemory && req.method === 'GET') {
+        return await session.harness.snapshot(memory, context) ?? memory.definition.initial();
+      }
       if (isChat && req.method === 'GET') return session.chat.read();
       if (isWorkspace && req.method === 'GET') {
         return await session.harness.snapshot(workspace, context) ?? workspace.definition.initial();
@@ -132,16 +137,18 @@ export async function startRunner(
         if (!record) throw new HttpError(404);
         return record;
       }
-      if (req.method !== 'POST' || (!isChat && !isWorkspace && req.url !== '/requests')) throw new HttpError(404);
-      const input = await body(req, isWorkspace || isChat ? 16 * 1024 : 1024);
+      const isBrowserCommand = isWorkspace || isChat || isMemory;
+      if (req.method !== 'POST' || (!isBrowserCommand && req.url !== '/requests')) throw new HttpError(404);
+      const input = await body(req, isBrowserCommand ? 16 * 1024 : 1024);
       const requestId = input?.requestId;
-      if (!isWorkspace && !isChat && (!validRequestId(requestId) || Object.keys(input).length !== 1)) throw new HttpError(400);
+      if (!isBrowserCommand && (!validRequestId(requestId) || Object.keys(input).length !== 1)) throw new HttpError(400);
       if (queued >= 64) throw new HttpError(503);
       queued++;
       const result = tail.then(async () => {
         if (active !== session) throw new HttpError(503);
-        if (isWorkspace || isChat) {
-          const saved = isChat ? await session.chat.submit(input) : await saveWorkspace(session.harness, input);
+        if (isBrowserCommand) {
+          const save = isMemory ? saveMemory : saveWorkspace;
+          const saved = isChat ? await session.chat.submit(input) : await save(session.harness, input);
           failures = 0;
           return saved;
         }
