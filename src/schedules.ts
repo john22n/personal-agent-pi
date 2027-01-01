@@ -1,6 +1,6 @@
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
 import {
-  defineDoc, defineExtension, defineSignal, defineTask, ROOT_CONVERSATION_ID, type Harness, type TaskId,
+  defineDoc, defineDocFamily, defineExtension, defineSignal, defineTask, ROOT_CONVERSATION_ID, type Harness, type TaskId,
 } from '@earendil-works/pi-durable';
 import { bool, compile, int, obj, oneOf, opt, str } from '@earendil-works/pi-schema';
 import { Temporal } from '@js-temporal/polyfill';
@@ -8,9 +8,10 @@ import { createHash } from 'node:crypto';
 import { readFeeds } from './brief-feeds.ts';
 import { type CommandReceipts, findReceipt, recordReceipt } from './command-receipts.ts';
 import { localDay, resolveTime } from './schedule-time.ts';
+import { validScheduleRule } from './schedule-rule.ts';
 import type { Brief, Delivery, Schedule, Schedules } from './schedule-types.ts';
 import { HttpError, uuidV4 } from './http.ts';
-import { validTitle, workspace } from './workspace.ts';
+import { workspace } from './workspace.ts';
 
 const uuid = str({ pattern: uuidV4.source });
 const preference = str({ maxLength: 80 });
@@ -37,6 +38,13 @@ const receipts = defineDoc<CommandReceipts<{ saved: Schedule }>>({
   checkpointWhen: (_, __, info) => info.deltasSinceBase >= 31,
 });
 
+// Independent of bounded rules and receipts: a reclaimed ID must never become a new schedule.
+// No deadline-based expiry: edits can move the deadline earlier than an old create command.
+const retired = defineDocFamily<{ used: boolean }, null>({
+  kind: 'owner.schedules.retired', version: 1, scope: 'session', family: true,
+  initial: () => ({ used: false }), checkpointWhen: () => true,
+});
+
 export async function readSchedules(harness: Harness): Promise<Schedules> {
   const { records, deliveries } = await harness.snapshot(schedules, context) ?? schedules.definition.initial();
   return { records, deliveries };
@@ -48,12 +56,13 @@ type ReadChat = () => Promise<{ runs: { decision?: { id: string; title: string }
 function occurrence(rule: Schedule, first: number, now: number) {
   if (!rule.daily) return { due: first, missed: 0, next: null };
   const day = Temporal.PlainDate.from(localDay(first, rule.zone));
-  const today = Temporal.PlainDate.from(localDay(now, rule.zone));
   const at = (date: Temporal.PlainDate) => resolveTime(date.toString(), rule.time, rule.zone);
+  // Reminders are distinct work: deliver one occurrence per wake without dropping the backlog.
+  if (rule.kind === 'reminder') return { due: first, missed: 0, next: at(day.add({ days: 1 })) };
+  const today = Temporal.PlainDate.from(localDay(now, rule.zone));
   const latest = at(today) <= now ? today : today.subtract({ days: 1 });
-  // Bound catch-up even for a very old start date. A brief is a snapshot, not a backlog.
-  const keep = rule.kind === 'brief' ? 1 : 16;
-  const missed = Math.max(0, day.until(latest).days + 1 - keep);
+  // A brief is a snapshot, not a backlog.
+  const missed = Math.max(0, day.until(latest).days);
   const date = day.add({ days: missed });
   return { due: missed ? at(date) : first, missed, next: at(date.add({ days: 1 })) };
 }
@@ -160,9 +169,8 @@ export function scheduleExtension(readChat: ReadChat) {
 export async function saveSchedule(harness: Harness, input: unknown): Promise<Schedule | Response> {
   if (!validCommand(input)) throw new HttpError(400);
   const { record, commandId, cancel = false } = input;
+  if (!validScheduleRule(record)) throw new HttpError(400);
   const next = resolveTime(record.date, record.time, record.zone);
-  if (!Number.isFinite(next) || !validTitle(record.title) ||
-      (record.kind === 'brief' ? !record.daily : record.preferences !== undefined)) throw new HttpError(400);
   const digest = createHash('sha256').update(JSON.stringify({ record, cancel }, [
     'record', 'cancel', ...Object.keys(record).sort(), 'city', 'nba', 'nfl',
   ])).digest('hex');
@@ -173,11 +181,17 @@ export async function saveSchedule(harness: Harness, input: unknown): Promise<Sc
     const doc = await tx.doc(schedules);
     const index = doc.records.findIndex(r => r.id === record.id);
     const current = doc.records[index];
-    if (!current && (record.revision !== 0 || cancel)) throw new HttpError(400);
+    if (!current && (record.revision !== 0 || cancel || (await tx.doc(retired, record.id, null)).used)) throw new HttpError(400);
     if (current && current.revision !== record.revision) return Response.json({ current }, { status: 409 });
     if (!cancel && next <= Date.now()) throw new HttpError(400);
-    if ((!current && doc.records.length >= 128) ||
-        (!cancel && !doc.tasks[record.id] && Object.keys(doc.tasks).length >= 16)) throw new HttpError(429);
+    if (!cancel && !doc.tasks[record.id] && Object.keys(doc.tasks).length >= 16) throw new HttpError(429);
+    if (!current && doc.records.length >= 128) {
+      const inactive = doc.records.findIndex(r => r.next === null && !doc.tasks[r.id]);
+      if (inactive === -1) throw new HttpError(429);
+      // Also guards rules persisted before the per-ID document family existed.
+      (await tx.doc(retired, doc.records[inactive].id, null)).used = true;
+      doc.records.splice(inactive, 1);
+    }
     const saved = { ...record, next: cancel ? null : next, revision: record.revision + 1, cancelled: cancel };
     const { id, revision } = saved;
     if (doc.tasks[id]) {

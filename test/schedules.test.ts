@@ -121,6 +121,47 @@ test('DST recovery delivers each late reminder but one brief from current tasks 
   });
 });
 
+test('daily reminders retain every occurrence after more than sixteen missed days', async t => {
+  const { harness, open } = await setup(t);
+  await saveSchedule(harness, command({ daily: true }));
+  const reopened = await open(Date.parse('2027-04-02T14:00Z'));
+  await t.waitFor(async () => assert.equal((await readSchedules(reopened)).records[0].next,
+    Date.parse('2027-04-03T13:00Z')));
+  const { deliveries } = await readSchedules(reopened);
+  assert.equal(deliveries.length, 21);
+  assert.equal(new Set(deliveries.map(d => d.due)).size, 21);
+  assert.equal(Math.min(...deliveries.map(d => d.due)), due);
+  assert.ok(deliveries.every(d => d.status === 'delivered' && d.missed === 0));
+});
+
+test('inactive slots are reclaimed without erasing deliveries or replaying cancelled edited rules', async t => {
+  const { harness, open } = await setup(t);
+  const completed = command();
+  await saveSchedule(harness, completed);
+  const reopened = await open(due);
+  await t.waitFor(async () => assert.equal((await readSchedules(reopened)).deliveries.length, 1));
+  const history = (await readSchedules(reopened)).deliveries;
+  const original = command({ date: '2030-01-01' });
+  await saveSchedule(reopened, original);
+  const edited = command({ ...original.record, revision: 1, date: '2029-01-01' });
+  await saveSchedule(reopened, edited);
+  await saveSchedule(reopened, { ...command({ ...edited.record, revision: 2 }), cancel: true });
+  for (let n = 0; n < 130; n++) {
+    const input = command({ date: '2028-01-01' });
+    await saveSchedule(reopened, input);
+    await saveSchedule(reopened, { ...command({ ...input.record, revision: 1 }), cancel: true });
+  }
+  const recovered = await open(due + 60000);
+  const snapshot = await readSchedules(recovered);
+  assert.equal(snapshot.records.length, 128);
+  assert.deepEqual(snapshot.deliveries, history);
+  assert.ok(!snapshot.records.some(r => r.id === original.record.id));
+  for (const replay of [original, edited, command(original.record), command({ ...edited.record, revision: 0 })]) {
+    await assert.rejects(saveSchedule(recovered, replay), { status: 400 });
+  }
+  assert.deepEqual(await readSchedules(recovered), snapshot);
+});
+
 test('cancellation during a brief read wins before delivery commits', async t => {
   const started = Promise.withResolvers<void>();
   const finish = Promise.withResolvers<{ runs: [] }>();

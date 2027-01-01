@@ -7,7 +7,7 @@ import { teams, type Rule, type Schedule } from '../src/schedule-types.ts';
 const zones = ['UTC', ...Intl.supportedValuesOf('timeZone')];
 const blank = { city: '', nba: '', nfl: '' };
 
-export function when(epoch: number, timeZone: string) {
+export function formatScheduleTime(epoch: number, timeZone: string) {
   return new Date(epoch).toLocaleString('en-US', { timeZone, month:'short', day:'numeric', year:'numeric',
     hour:'numeric', minute:'2-digit', timeZoneName:'short' });
 }
@@ -24,7 +24,7 @@ export function Preview({ rule, next }: { rule: Rule; next: number }) {
   const gap = wall.toString({smallestUnit:'minute'}) !== `${rule.date}T${rule.time}`;
   const repeated = wall.toZonedDateTime(rule.zone, {disambiguation:'later'}).epochMilliseconds !== next;
   return <section className="time-preview">
-    <b>{when(next, rule.zone)}</b>
+    <b>{formatScheduleTime(next, rule.zone)}</b>
     <small>{rule.daily ? `Daily at ${rule.time}` : 'Once'} · {rule.zone}</small>
     <small>{new Date(next).toISOString().slice(0,16).replace('T',' ')} UTC · In-app only</small>
     {gap && <p>The clock skips this time. Pi will use the first valid instant.</p>}

@@ -68,7 +68,7 @@ async function setup(t: TestContext, chatFetch?: typeof fetch, beforeOpen?: (t: 
   return device;
 }
 
-async function ownerClient(device: Awaited<ReturnType<typeof setup>>, path: '/workspace' | '/chat' | '/memory') {
+async function ownerClient(device: Awaited<ReturnType<typeof setup>>, path: '/workspace' | '/chat' | '/memory' | '/schedules') {
   const send = device();
   const headers = { [assertion]: await sign(), origin };
   return async (input?: unknown, expected: number | 'raw' = 200) => {
@@ -446,34 +446,47 @@ test('Chat denies an expired approval without a signal instead of parking again'
   assert.equal(requests, 2);
 });
 
-test('Chat refuses to reopen a pending call with a missing or conflicting gate', async t => {
-  let requests = 0;
-  const device = await setup(t, async () => { requests++; return fixture({ title: 'Plan trip' }); });
-  const chat = await chatClient(device);
-  await chat({ requestId: crypto.randomUUID(), text: 'Add a trip' });
-  await t.waitFor(async () => assert.equal((await chat()).runs[0].status, 'waiting'));
-  const { decision } = (await chat()).runs[0];
+for (const tool of ['workspace_create_task', 'schedules_propose']) {
+  test(`Chat refuses to reopen pending ${tool} with a missing or conflicting gate`, async t => {
+    let requests = 0;
+    const args = tool === 'schedules_propose' ? {
+      title: 'Plan trip', kind: 'reminder', date: '2099-01-01', time: '09:00', zone: 'UTC', daily: false,
+    } : { title: 'Plan trip' };
+    const device = await setup(t, async () => { requests++; return fixture({ tool, args }); });
+    const chat = await chatClient(device);
+    await chat({ requestId: crypto.randomUUID(), text: 'Add a trip',
+      ...(tool === 'schedules_propose' && { skills: ['managing-schedules'] }) });
+    await t.waitFor(async () => assert.equal((await chat()).runs[0].status, 'waiting'));
+    const { decision } = (await chat()).runs[0];
 
-  const prototype: Registry = Object.getPrototypeOf(createRegistry());
-  const install = prototype.install;
-  const dispatch = t.mock.fn(async () => ({}));
-  for (const mode of ['missing', 'conflict']) {
-    const mock = t.mock.method(prototype, 'install', function (this: Registry, extension: Extension) {
-      if (extension.name !== 'owner.workspace.v1') return install.call(this, extension);
-      if (mode === 'missing') return;
-      install.call(this, extension);
-      install.call(this, { name: 'conflict', tools: [{ ...extension.tools![0], execute: dispatch }] });
-    });
-    await assert.rejects(device.restart(), /Missing or conflicting workspace_create_task gate/);
-    mock.mock.restore();
-  }
-  await device.restart();
-  assert.deepEqual((await chat()).runs[0].decision, decision);
-  const workspace = await workspaceClient(device);
-  assert.deepEqual((await workspace()).tasks, []);
-  assert.equal(dispatch.mock.callCount(), 0);
-  assert.equal(requests, 1);
-});
+    const prototype: Registry = Object.getPrototypeOf(createRegistry());
+    const install = prototype.install;
+    const dispatch = t.mock.fn(async () => ({}));
+    for (const mode of ['missing', 'conflict']) {
+      const mock = t.mock.method(prototype, 'install', function (this: Registry, extension: Extension) {
+        if (extension.name !== 'owner.workspace.v1') return install.call(this, extension);
+        install.call(this, extension);
+        if (mode === 'missing') {
+          const snapshot = this.snapshot();
+          const tools = snapshot.tools;
+          t.mock.method(snapshot, 'tools', () => tools.call(snapshot).filter(gate => gate.tool.name !== tool));
+          return;
+        }
+        install.call(this, { name: 'conflict', tools: [{ ...extension.tools!.find(gate => gate.name === tool)!, execute: dispatch }] });
+      });
+      await assert.rejects(device.restart(), new RegExp(`Missing or conflicting ${tool} gate`));
+      mock.mock.restore();
+    }
+    await device.restart();
+    assert.deepEqual((await chat()).runs[0].decision, decision);
+    const workspace = await workspaceClient(device);
+    assert.deepEqual((await workspace()).tasks, []);
+    const schedules = await ownerClient(device, '/schedules');
+    assert.partialDeepStrictEqual(await schedules(), { records: [], deliveries: [] });
+    assert.equal(dispatch.mock.callCount(), 0);
+    assert.equal(requests, 1);
+  });
+}
 
 test('Chat marks empty and truncated replies failed and retains partial text after reopen', async t => {
   let requests = 0;

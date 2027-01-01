@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { Bell, ChevronRight, CloudSun, Newspaper, Plus, SlidersHorizontal } from 'lucide-react';
 import { localDay } from '../src/schedule-time.ts';
 import type { Brief, Delivery, Rule, Schedule, Schedules } from '../src/schedule-types.ts';
-import { newRule, ScheduleEditor, when } from './schedule-editor.tsx';
+import { newRule, ScheduleEditor, formatScheduleTime } from './schedule-editor.tsx';
 import { localDateKey } from './use-workspace.ts';
 import './schedules.css';
 
@@ -27,11 +27,11 @@ function Sources({ brief, zone }: { brief: Brief; zone: string }) {
         {!feed ? <p>Scores unavailable.</p> : <>
           {!recent?.length && <small>{next?.length ? 'No recent result.' : 'No games returned for yesterday through the next 14 days.'}</small>}
           {recent?.map(game => <div key={`${game.start}:${game.home}`}>
-            <small>{game.status === 'in-progress' ? 'In progress at delivery' : game.status === 'final' ? 'Final' : 'Delayed'} · {when(game.start,zone)}</small>
+            <small>{game.status === 'in-progress' ? 'In progress at delivery' : game.status === 'final' ? 'Final' : 'Delayed'} · {formatScheduleTime(game.start,zone)}</small>
             <div className="between">{game.away}<b>{game.awayScore}</b></div>
             <div className="between">{game.home}<b>{game.homeScore}</b></div>
           </div>)}
-          {next?.map(game=><details key={`${game.start}:${game.home}`}><summary>Next game</summary>{game.away} at {game.home}<small>{when(game.start,zone)}</small></details>)}
+          {next?.map(game=><details key={`${game.start}:${game.home}`}><summary>Next game</summary>{game.away} at {game.home}<small>{formatScheduleTime(game.start,zone)}</small></details>)}
         </>}
       </div>;
     })}</div>
@@ -47,8 +47,8 @@ function DeliveryCard({ item, customize, remind }: {
     <div className="between"><small>{item.kind === 'brief' ? 'Daily brief' : 'Reminder'} · {status}{item.late && ' late'}</small>
       {customize && <button onClick={customize}><SlidersHorizontal/>Customize</button>}</div>
     <h2>{item.title}</h2>
-    <small>{when(item.deliveredAt ?? item.due, zone)}</small>
-    {item.retryAt && item.status === 'retry' && <p>Next attempt: {when(item.retryAt,zone)}</p>}
+    <small>{formatScheduleTime(item.deliveredAt ?? item.due, zone)}</small>
+    {item.retryAt && item.status === 'retry' && <p>Next attempt: {formatScheduleTime(item.retryAt,zone)}</p>}
     {item.missed > 0 && <p>Combined missed runs into one delivery. Missed: {item.missed}.</p>}
     {brief && <>
       <Sources brief={brief} zone={zone}/>
@@ -62,12 +62,12 @@ function DeliveryCard({ item, customize, remind }: {
     </>}
     <details><summary>{brief?'Sources & delivery':'Delivery details'}</summary>
       {brief && <>
-        <small>Workspace and Chat · {when(brief.at,zone)}</small>
-        {brief.feeds.weather && <small>Weather by <a href="https://open-meteo.com/" rel="noreferrer">Open-Meteo</a> · Valid at {when(brief.feeds.weather.at,zone)} · Current and daily temperatures converted to °F.
+        <small>Workspace and Chat · {formatScheduleTime(brief.at,zone)}</small>
+        {brief.feeds.weather && <small>Weather by <a href="https://open-meteo.com/" rel="noreferrer">Open-Meteo</a> · Valid at {formatScheduleTime(brief.feeds.weather.at,zone)} · Current and daily temperatures converted to °F.
           {' '}Location by <a href="https://www.geonames.org/" rel="noreferrer">GeoNames</a> via Open-Meteo · <a href="https://creativecommons.org/licenses/by/4.0/" rel="noreferrer">CC BY 4.0</a></small>}
-        {(['nba','nfl'] as const).map(key=>brief.feeds[key] && <small key={key}><a href={`https://www.espn.com/${key}/`} rel="noreferrer">ESPN {key.toUpperCase()}</a> · Checked at {when(brief.feeds[key].at,zone)}</small>)}
+        {(['nba','nfl'] as const).map(key=>brief.feeds[key] && <small key={key}><a href={`https://www.espn.com/${key}/`} rel="noreferrer">ESPN {key.toUpperCase()}</a> · Checked at {formatScheduleTime(brief.feeds[key].at,zone)}</small>)}
       </>}
-      <small>Scheduled for {when(item.due,zone)} · Attempts: {item.attempts} of 3</small>
+      <small>Scheduled for {formatScheduleTime(item.due,zone)} · Attempts: {item.attempts} of 3</small>
     </details>
   </article>;
 }
@@ -115,7 +115,7 @@ export function ScheduleBoard({ denied, refreshId, today, manager }: Props) {
   function saved(record:Schedule) {
     edit(undefined);
     select(record.id);
-    setNotice(record.cancelled ? `Cancelled “${record.title}”.` : `Saved “${record.title}” for ${when(record.next!,record.zone)}.`);
+    setNotice(record.cancelled ? `Cancelled “${record.title}”.` : `Saved “${record.title}” for ${formatScheduleTime(record.next!,record.zone)}.`);
     reload(n=>n+1);
   }
   const cards = delivered.map(item=>{
@@ -137,11 +137,11 @@ export function ScheduleBoard({ denied, refreshId, today, manager }: Props) {
         {!upcoming.length && <p>{manager ? 'No active schedules.' : 'No more reminders or briefs due today.'}</p>}
         {upcoming.map(r=><button key={r.id} className="task" aria-pressed={manager && current===r}
           onClick={()=>manager?select(r.id):open(r)}>{r.kind==='brief'?<Newspaper/>:<Bell/>}<span>{r.title}
-            <small>{r.daily?'Daily':'Once'} · {when(r.next!,r.zone)}</small></span><ChevronRight/></button>)}
+            <small>{r.daily?'Daily':'Once'} · {formatScheduleTime(r.next!,r.zone)}</small></span><ChevronRight/></button>)}
         {!manager && <a className="all-schedules" href="#schedules">All schedules ({active.length}) & history <ChevronRight/></a>}
       </div>
       {manager && current && <section className="panel schedule-detail"><small>{current.kind==='brief'?'Daily brief':'Reminder'}</small>
-        <h2>{current.title}</h2><p>Next: {when(current.next!,current.zone)}</p>
+        <h2>{current.title}</h2><p>Next: {formatScheduleTime(current.next!,current.zone)}</p>
         <p>{current.daily?`Daily at ${current.time}`:'Once'} · {current.zone}</p>
         {current.preferences && <p>{Object.values(current.preferences).filter(Boolean).join(' · ')}</p>}
         <div className="buttons"><button className="primary" onClick={()=>open(current)}>Edit schedule</button>

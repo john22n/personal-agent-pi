@@ -7,6 +7,7 @@ import {
 import { bool, compile, lit, obj, oneOf, opt, str } from '@earendil-works/pi-schema';
 import { readSchedules, saveSchedule } from './schedules.ts';
 import { resolveTime } from './schedule-time.ts';
+import { validScheduleRule } from './schedule-rule.ts';
 import type { Rule } from './schedule-types.ts';
 import { saveWorkspace, titleLimit, validTitle } from './workspace.ts';
 import { uuidV4 } from './http.ts';
@@ -35,14 +36,25 @@ export const decision = defineSignal({ name: 'owner.create_task', version: 1,
   schema: obj({ allow: bool(), schedule: opt(scheduleSchema) }) });
 
 export function approvedRule(value: unknown, id: string) {
-  if (!validRule(value) || value.id !== id || !validTitle(value.title) ||
-      (value.kind === 'brief' ? !value.daily : value.preferences !== undefined) ||
-      !Number.isFinite(resolveTime(value.date, value.time, value.zone))) return;
+  if (!validRule(value) || value.id !== id || !validScheduleRule(value)) return;
   return value;
 }
 
 function taskResult(outcome: 'unavailable' | 'denied' | 'conflict' | 'created'): ToolExecutionResult {
   return { isError: outcome !== 'created', details: outcome, output: [{ type: 'text', text: `Task ${outcome}` }] };
+}
+
+async function approval(api: ToolExecutionApi, ctx: Context, preview: (id: string) => Preview | undefined) {
+  // Keep the memo name and exact serialized preview stable across recovery and every wake.
+  const { id, until } = await api.memo('approval', { id: crypto.randomUUID(), until: api.now() + 86400000 }, ctx);
+  const checked = preview(id);
+  if (!checked) return { kind: 'invalid' } as const;
+  const key = JSON.stringify(checked);
+  const answer = await api.readSignal(decision, key, ctx);
+  if (api.now() >= until) return { kind: 'denied' } as const;
+  if (!answer) return { kind: 'sleep', until, signals: [decision.key(key)] } as const;
+  if (answer.kind !== 'value' || !answer.value.allow) return { kind: 'denied' } as const;
+  return { kind: 'approved', preview: checked, schedule: answer.value.schedule } as const;
 }
 
 export function workspaceExtension(session: () => Harness, enabled: boolean, catalog?: SkillCatalog) {
@@ -77,12 +89,10 @@ export function workspaceExtension(session: () => Harness, enabled: boolean, cat
       async execute({ title }, api, ctx) {
         if (!validTitle(title) || !await permitted(api, ctx, 'managing-work')) return taskResult('unavailable');
         // Park inside the tool: recovery and every wake recheck the same exact preview before writing.
-        const { id, until } = await api.memo('approval', { id: crypto.randomUUID(), until: api.now() + 86400000 }, ctx);
-        const key = JSON.stringify({ id, title });
-        const answer = await api.readSignal(decision, key, ctx);
-        if (api.now() >= until) return taskResult('denied');
-        if (!answer) return { kind: 'sleep', until, signals: [decision.key(key)] };
-        if (answer.kind !== 'value' || !answer.value.allow || answer.value.schedule) return taskResult('denied');
+        const answer = await approval(api, ctx, id => ({ id, title }));
+        if (answer.kind === 'sleep') return answer;
+        if (answer.kind !== 'approved' || answer.schedule) return taskResult('denied');
+        const { id } = answer.preview;
         const result = await saveWorkspace(session(), {
           commandId: id, kind: 'task', record: { id, title, revision: 0, projectId: null, due: '', status: 'open' },
         });
@@ -95,16 +105,14 @@ export function workspaceExtension(session: () => Harness, enabled: boolean, cat
         const failure = (details: string): ToolExecutionResult => ({ isError: true, details,
           output: [{ type: 'text', text: `Schedule ${details}` }] });
         if (!await permitted(api, ctx, 'managing-schedules')) return failure('unavailable');
-        const { id, until } = await api.memo('approval', { id: crypto.randomUUID(), until: api.now() + 86400000 }, ctx);
-        const schedule = approvedRule({ id, revision: 0, title, kind, date, time, zone, daily }, id);
-        if (!schedule) return failure('invalid');
-        const next = resolveTime(date, time, zone);
-        const key = JSON.stringify({ id, title, schedule, next });
-        const answer = await api.readSignal(decision, key, ctx);
-        if (api.now() >= until) return failure('denied');
-        if (!answer) return { kind: 'sleep', until, signals: [decision.key(key)] };
-        if (answer.kind !== 'value' || !answer.value.allow) return failure('denied');
-        const record = approvedRule(answer.value.schedule ?? schedule, id);
+        const answer = await approval(api, ctx, id => {
+          const schedule = approvedRule({ id, revision: 0, title, kind, date, time, zone, daily }, id);
+          if (schedule) return { id, title, schedule, next: resolveTime(date, time, zone) };
+        });
+        if (answer.kind === 'sleep') return answer;
+        if (answer.kind !== 'approved') return failure(answer.kind);
+        const { id } = answer.preview;
+        const record = approvedRule(answer.schedule ?? answer.preview.schedule, id);
         if (!record) return failure('invalid');
         const saved = await saveSchedule(session(), { commandId: id, record });
         if (saved instanceof Response) return failure('rejected');
