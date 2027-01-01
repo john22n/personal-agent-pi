@@ -60,6 +60,9 @@ test('the runner protects compiled assets and requests on one origin', async (t)
   const app = await startRunner(db.url, storageToken, authFromEnv({ API_TOKEN: apiToken }));
   t.after(app.close);
   const headers = { authorization: `Bearer ${apiToken}` };
+  for (const method of ['GET', 'POST']) {
+    assert.equal((await fetch(app.url + '/workspace', { method, headers })).status, 404);
+  }
   for (const path of ['/', '/assets/app.js', '/requests/example']) {
     assert.equal((await fetch(app.url + path)).status, 401);
   }

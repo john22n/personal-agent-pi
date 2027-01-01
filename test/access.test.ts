@@ -5,7 +5,7 @@ import test, { type TestContext } from 'node:test';
 import { exportJWK, generateKeyPair, SignJWT, type JWTPayload } from 'jose';
 import { authFromEnv } from '../src/access.ts';
 import { startRunner } from '../src/runner.ts';
-import { startStorage } from '../src/storage.ts';
+import { startStorage } from './backend.ts';
 import { stageAssets } from './assets.ts';
 
 const browser = {
@@ -36,9 +36,10 @@ async function setup(t: TestContext) {
     assert.equal(String(url), browser.BROWSER_ISSUER + '/cdn-cgi/access/certs');
     return Response.json({ keys: [jwk] });
   });
-  const app = await startRunner(db.url, storageToken, authFromEnv(browser));
+  const open = () => startRunner(db.url, storageToken, authFromEnv(browser));
+  let app = await open();
   t.after(async () => { await app.close(); await db.close(); });
-  return function device() {
+  function device() {
     const agent = new Agent({ keepAlive: true, maxSockets: 1 });
     t.after(() => agent.destroy());
     return async (path: string, headers: OutgoingHttpHeaders, body?: string) => {
@@ -51,12 +52,130 @@ async function setup(t: TestContext) {
       for await (const chunk of res) text += chunk;
       return { status: res.statusCode, text, reused: req.reusedSocket };
     };
+  }
+  device.restart = async () => {
+    await app.close();
+    app = await open();
+  };
+  return device;
+}
+
+async function workspaceClient(device: Awaited<ReturnType<typeof setup>>) {
+  const send = device();
+  const headers = { [assertion]: await sign(), origin };
+  return async (input?: unknown, expected: number | 'raw' = 200) => {
+    const response = await send('/workspace', headers, JSON.stringify(input));
+    if (expected === 'raw') return response;
+    assert.equal(response.status, expected);
+    return JSON.parse(response.text);
   };
 }
 
-test('only the signed owner can load the staged page and script', async (t) => {
-  await stageAssets(t);
+const task = { id: crypto.randomUUID(), revision: 0, title: 'Plan', projectId: null, due: '', status: 'open' };
+const project = {
+  id: crypto.randomUUID(), revision: 0, title: 'Trip', description: '',
+  reference: 'https://example.invalid/plan', status: 'paused', archived: false,
+};
+
+test('workspace rejects invalid commands, dates, references and dangling assignments without writing', async (t) => {
+  const save = await workspaceClient(await setup(t));
+  for (const input of [null, {}, { kind: 'task', record: null }, { kind: 'other', record: task },
+    { kind: 'project', record: project, confirmOpen: '1' }, { kind: 'task', record: task, extra: true }]) {
+    await save(input, 400);
+  }
+  for (const fields of [{ id: 'bad' }, { revision: 1 }, { revision: -1 }, { title: '  ' },
+    { title: 'x'.repeat(101) }, { due: '2027-02-29' }, { due: 'today' }, { projectId: project.id },
+    { status: 'active' }, { extra: true }]) {
+    await save({ kind: 'task', record: { ...task, ...fields } }, 400);
+  }
+  for (const fields of [{ archived: 1 }, { status: 'open' }, { reference: 'javascript:alert(1)' },
+    { reference: 'https://example.invalid/' + 'x'.repeat(500) }, { description: 'x'.repeat(1001) }]) {
+    await save({ kind: 'project', record: { ...project, ...fields } }, 400);
+  }
+  assert.deepEqual(await save(), { tasks: [], projects: [] });
+});
+
+test('workspace stays readable after checkpoints and an over-capacity write', async (t) => {
+  const device = await setup(t);
+  const save = await workspaceClient(device);
+  const projects = [];
+  const record = { ...project, title: '\u0001'.repeat(100), description: '\u0001'.repeat(1000) };
+  for (let i = 0; i < 80; i++) {
+    const result = await save({ kind: 'project', record: { ...record, id: crypto.randomUUID() } }, 'raw');
+    if (result.status === 400) break;
+    assert.equal(result.status, 200);
+    projects.push(JSON.parse(result.text));
+  }
+  assert.ok(projects.length > 70 && projects.length < 80);
+  await device.restart();
+  assert.deepEqual(await save(), { tasks: [], projects });
+});
+
+test('workspace warns on project completion and archive without moving or closing tasks', async (t) => {
+  const device = await setup(t);
+  const save = await workspaceClient(device);
+  const other = await workspaceClient(device);
+  const created = await save({ kind: 'project', record: project });
+  assert.deepEqual(created, { ...project, revision: 1 });
+  const open = await other({ kind: 'task', record: { ...task, projectId: created.id, due: '2028-02-29' } });
+  const complete = { kind: 'project', record: { ...created, status: 'completed' } };
+  assert.deepEqual(await save(complete, 409), { open: 1 });
+  const extra = await other({ kind: 'task', record: { ...task, id: crypto.randomUUID(), projectId: created.id } });
+  assert.deepEqual(await save({ ...complete, confirmOpen: 1 }, 409), { open: 2 });
+  const done = await save({ ...complete, confirmOpen: 2 });
+  assert.deepEqual(done, { ...complete.record, revision: 2 });
+  assert.deepEqual(await other(complete, 409), { current: done });
+  const moved = await other({ kind: 'task', record: { ...extra, projectId: null } });
+  const archive = { kind: 'project', record: { ...done, archived: true } };
+  assert.deepEqual(await save(archive, 409), { open: 1 });
+  const archived = await save({ ...archive, confirmOpen: 1 });
+  await device.restart();
+  assert.deepEqual(await other(), { projects: [archived], tasks: [open, { ...extra, projectId: null, revision: 2 }] });
+  const restored = await save({ kind: 'project', record: { ...archived, archived: false, status: 'active' } });
+  assert.deepEqual(restored, { ...created, status: 'active', revision: 4 });
+  const completed = await other({ kind: 'task', record: { ...moved, status: 'completed', completedAt: 'fake' } });
+  assert.equal(new Date(completed.completedAt).toISOString(), completed.completedAt);
+  const edited = await other({ kind: 'task', record: { ...completed, title: 'Edited', completedAt: null } });
+  assert.equal(edited.completedAt, completed.completedAt);
+  const cancelled = await other({ kind: 'task', record: { ...edited, status: 'cancelled' } });
+  assert.equal(cancelled.completedAt, null);
+});
+
+test('workspace rejects duplicate creates and stale edits across devices and runner replacement', async (t) => {
+  const device = await setup(t);
+  const first = await workspaceClient(device);
+  const second = await workspaceClient(device);
+  const create = { kind: 'task', record: task };
+  const saved = await first(create);
+  assert.deepEqual(saved, { ...task, revision: 1, completedAt: null });
+  assert.deepEqual(await second(create, 409), { current: saved });
+  const results = await Promise.all([
+    first({ kind: 'task', record: { ...saved, title: 'New' } }, 'raw'),
+    second({ kind: 'task', record: { ...saved, status: 'cancelled' } }, 'raw'),
+  ]);
+  assert.deepEqual(results.map(result => result.status).sort(), [200, 409]);
+  const winner = JSON.parse(results.find(result => result.status === 200).text);
+  assert.deepEqual(winner, results[0].status === 200 ? { ...saved, title: 'New', revision: 2 }
+    : { ...saved, status: 'cancelled', revision: 2 });
+  assert.deepEqual(JSON.parse(results.find(result => result.status === 409).text), { current: winner });
+  await device.restart();
+  assert.deepEqual(await second(), { tasks: [winner], projects: [] });
+});
+
+test('only the signed owner can open the empty workspace and mutations require Origin', async (t) => {
   const send = (await setup(t))();
+  const owner = { [assertion]: await sign() };
+  assert.equal((await send('/workspace', {})).status, 401);
+  assert.equal((await send('/workspace', { [assertion]: await sign({ email: 'other@example.invalid' }), origin }, '{}')).status, 401);
+  assert.equal((await send('/workspace', owner, '{}')).status, 403);
+  const read = await send('/workspace', owner);
+  assert.equal(read.status, 200);
+  assert.deepEqual(JSON.parse(read.text), { tasks: [], projects: [] });
+});
+
+test('only the signed owner can load the staged page and script', async (t) => {
+  const send = (await setup(t))();
+  await stageAssets(t);
   const owner = { [assertion]: await sign() };
   const other = { [assertion]: await sign({ email: 'other@example.invalid' }) };
   for (const [path, expected] of [

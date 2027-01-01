@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { body, HttpError, serve } from './http.ts';
 import { authFromEnv, createRunnerVerifier, type RunnerAuthSettings } from './access.ts';
 import { connect, type RunnerOwnership } from './remote.ts';
+import { saveWorkspace, workspace } from './workspace.ts';
 
 function validRequestId(value: unknown): value is string {
   return typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(value);
@@ -93,6 +94,10 @@ export async function startRunner(
       const session = active;
       if (!session) throw new HttpError(503);
       const { root, storage } = session;
+      const isWorkspace = settings.mode === 'browser' && req.url === '/workspace';
+      if (isWorkspace && req.method === 'GET') {
+        return await session.harness.snapshot(workspace, context) ?? workspace.definition.initial();
+      }
       if (req.method === 'GET' && req.url?.startsWith('/requests/')) {
         const requestId = req.url.slice('/requests/'.length);
         if (!validRequestId(requestId)) throw new HttpError(404);
@@ -100,14 +105,19 @@ export async function startRunner(
         if (!record) throw new HttpError(404);
         return record;
       }
-      if (req.method !== 'POST' || req.url !== '/requests') throw new HttpError(404);
-      const input = await body(req, 1024);
+      if (req.method !== 'POST' || (!isWorkspace && req.url !== '/requests')) throw new HttpError(404);
+      const input = await body(req, isWorkspace ? 16 * 1024 : 1024);
       const requestId = input?.requestId;
-      if (!validRequestId(requestId) || Object.keys(input).length !== 1) throw new HttpError(400);
+      if (!isWorkspace && (!validRequestId(requestId) || Object.keys(input).length !== 1)) throw new HttpError(400);
       if (queued >= 64) throw new HttpError(503);
       queued++;
       const result = tail.then(async () => {
         if (active !== session) throw new HttpError(503);
+        if (isWorkspace) {
+          const saved = await saveWorkspace(session.harness, input);
+          failures = 0;
+          return saved;
+        }
         const submission = await root.submit(
           { type: 'input', content: 'Synthetic request', requestId },
           context,

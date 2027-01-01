@@ -21,6 +21,7 @@ export async function serve(
       if (!await verify(req)) throw new HttpError(401);
       const result = await handle(req);
       if (result instanceof Response) {
+        res.statusCode = result.status;
         res.setHeader('content-type', result.headers.get('content-type')!);
         res.setHeader('x-content-type-options', 'nosniff');
         res.end(await result.bytes());
