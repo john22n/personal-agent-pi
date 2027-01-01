@@ -52,6 +52,37 @@ async function runtime(t: TestContext) {
   };
 }
 
+test('History projects only safe pin fields for settled and queued inputs without consulting the catalog', async t => {
+  const app = await runtime(t);
+  const { harness, channel } = await app.open();
+  const id = (await harness.snapshot(chat, context))!.conversationId!;
+  const conversation = (await harness.conversation(id, context))!;
+  const historic = { name: 'retired-skill', version: '0.1.0', digest: '0'.repeat(64) };
+  const skills = [null, { ...historic, name: 12 }, { ...historic, name: 'bad name' },
+    { ...historic, name: 'bad-version', version: {} }, { ...historic, name: 'bad-digest', digest: 'invalid' },
+    { ...historic, instructions: 'PRIVATE' }];
+  async function admit(queued: boolean) {
+    const requestId = crypto.randomUUID();
+    await conversation.submit({ type: 'input', requestId, content: 'Historic', whenBusy: 'followUp',
+      entry: { kind: 'owner.input', data: { requestId, createdAt: Date.now(), queued, skills } },
+    }, context);
+    return requestId;
+  }
+  const requestId = await admit(false);
+  await t.waitFor(async () => assert.equal((await channel.read()).runs[0].status, 'failed'));
+  await assert.rejects(channel.submit({ requestId, text: 'Historic' }), { status: 409 });
+  await channel.submit({ requestId: crypto.randomUUID(), text: 'Create task' });
+  await t.waitFor(async () => assert.equal((await channel.read()).runs[1].status, 'waiting'));
+  await admit(true);
+  const restarted = await app.open();
+  const { paused, runs } = await restarted.channel.read();
+  assert.ok(paused);
+  assert.equal(runs[2].status, 'queued');
+  assert.deepEqual(runs[0].skills, [historic]);
+  assert.deepEqual(runs[2].skills, [historic]);
+  assert.equal(app.requests(), 1);
+});
+
 for (const mismatch of ['missing', 'version', 'digest'] as const) {
   test(`Pending ${mismatch} mismatch pauses before recovery; even a forced wake cannot create a task or dispatch inference`, async t => {
     const app = await runtime(t);

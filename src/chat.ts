@@ -7,7 +7,8 @@ import { chat, decision, pendingDecision, taskTool, type workspaceExtension } fr
 import { chatErrors, chatModel, completeReceipt, inputTokens, maxTurns } from './chat-provider.ts';
 import { messageLimit } from './chat-limits.ts';
 import { HttpError, uuidV4 } from './http.ts';
-import { resolvePins, type SkillCatalog, type SkillPin } from './chat-skills.ts';
+import { liveSkills, resolvePins, type SkillCatalog } from './chat-skills.ts';
+import { isSkillPin, type SkillPin } from './runtime-skills.ts';
 
 export type ChatRun = {
   requestId: string;
@@ -26,6 +27,17 @@ export type ChatRun = {
 const historyLimit = 20;
 const knownErrors = new Set<string>(Object.values(chatErrors));
 type Admission = { requestId: string; createdAt: number; queued: boolean; skills?: SkillPin[] };
+
+function displayPins(value: unknown) {
+  if (!Array.isArray(value)) return {};
+  const skills: SkillPin[] = [];
+  for (const pin of value) {
+    if (!isSkillPin(pin) || skills.some(skill => skill.name === pin.name)) continue;
+    const { name, version, digest } = pin;
+    skills.push({ name, version, digest });
+  }
+  return skills.length ? { skills } : {};
+}
 
 function activity(run: ChatRun, entry: EntryRecord) {
   for (const message of entry.model ?? []) {
@@ -62,7 +74,7 @@ async function history(storage: Storage, { conversation, entries, docs }: Conver
       const status = live?.run?.first !== entry.id ? 'completed' : live.generation || live.tools ? 'running' : 'accepted';
       const steps: ChatRun['steps'] = queued ? ['Accepted', 'Queued'] : ['Accepted'];
       if (status !== 'accepted') steps.push('Running');
-      runs.push({ requestId, text, createdAt, status, steps, ...(skills?.length ? { skills } : {}) });
+      runs.push({ requestId, text, createdAt, status, steps, ...displayPins(skills) });
     } else if (runs.length) {
       activity(runs[runs.length - 1], entry);
     }
@@ -71,7 +83,7 @@ async function history(storage: Storage, { conversation, entries, docs }: Conver
     if (item.mode === 'write' || typeof item.content !== 'string') continue;
     const { requestId, createdAt, skills } = item.entry?.data as Admission;
     runs.push({ requestId, text: item.content, createdAt, status: 'queued', steps: ['Accepted', 'Queued'],
-      ...(skills?.length ? { skills } : {}) });
+      ...displayPins(skills) });
   }
   const recent = runs.slice(-historyLimit);
   // Only settled failures need metadata outside the view. Never infer placement from a later scan.
@@ -138,9 +150,7 @@ export async function openChat(harness: Harness, storage: Storage, enabled: bool
     const inbox = await harness.snapshot(InboxDoc, conversation.id, context);
     try {
       if (live?.run) {
-        const entry = live.run.first ? (await storage.entry(conversation.id, live.run.first, context))?.entry : undefined;
-        if (entry?.kind !== 'owner.input') throw new Error('Missing Chat input');
-        resolvePins((entry.data as Admission).skills, catalog);
+        await liveSkills(live.run.first, async id => (await storage.entry(conversation.id, id, context))?.entry, catalog);
       }
       for (const item of inbox?.items ?? []) {
         if (item.mode !== 'write') resolvePins((item.entry?.data as Admission)?.skills, catalog);
@@ -190,8 +200,9 @@ export async function openChat(harness: Harness, storage: Storage, enabled: bool
           const original = entry ? entry.model?.[0]?.content :
             queued && queued.mode !== 'write' ? queued.content : undefined;
           const originalData = (entry?.data ?? queued?.entry?.data) as Admission | undefined;
-          if (original !== text || JSON.stringify(originalData?.skills?.map(skill => skill.name) ?? []) !==
-              JSON.stringify(skills.map(skill => skill.name))) throw new HttpError(409);
+          const pins = originalData?.skills === undefined ? [] : originalData.skills;
+          if (original !== text || !Array.isArray(pins) || pins.length !== skills.length ||
+              pins.some((pin, i) => !isSkillPin(pin) || pin.name !== skills[i].name)) throw new HttpError(409);
           return;
         }
         // Keep a pending decision in the history window even when more inputs arrive.

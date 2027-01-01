@@ -5,8 +5,20 @@ import { join, parse, resolve, sep } from 'node:path';
 const names = ['managing-work', 'managing-memory', 'reviewing-status', 'managing-schedules'];
 const maxPackageBytes = 64 * 1024;
 
-type SkillMetadata = { name: string; description: string; version: string; digest: string };
+export type SkillPin = { name: string; version: string; digest: string };
+type SkillMetadata = SkillPin & { description: string };
 type Skill = SkillMetadata & { instructions: string };
+
+const versionPattern = /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/;
+
+/** Validate stored metadata independently of which packages are installed today. */
+export function isSkillPin(value: unknown): value is SkillPin {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const { name, version, digest } = value as Partial<SkillPin>;
+  return typeof name === 'string' && name.length <= 64 && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name) &&
+    typeof version === 'string' && versionPattern.test(version) &&
+    typeof digest === 'string' && /^[a-f0-9]{64}$/.test(digest);
+}
 
 /** Loads a trusted application-configured package root; never a request-supplied path. */
 export function loadSkills(root: string) {
@@ -38,10 +50,10 @@ export function loadSkills(root: string) {
     const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
     if (/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/u.test(text)) throw new Error('Invalid runtime skill text');
     const lines = text.split('\n');
+    const version = /^  version: "([0-9.]+)"$/.exec(lines[4] ?? '')?.[1];
     if (lines[0] !== '---' || lines[1] !== `name: ${name}` ||
         !lines[2]?.startsWith('description: "') || lines[3] !== 'metadata:' ||
-        !/^  version: "(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"$/.test(lines[4] ?? '') ||
-        lines[5] !== '---') {
+        !version || !versionPattern.test(version) || lines[5] !== '---') {
       throw new Error('Invalid runtime skill metadata');
     }
     const description: unknown = JSON.parse(lines[2].slice('description: '.length));
@@ -54,7 +66,7 @@ export function loadSkills(root: string) {
     const skill = {
       name,
       description,
-      version: JSON.parse(lines[4].slice('  version: '.length)) as string,
+      version,
       digest: createHash('sha256').update(bytes).digest('hex'),
       instructions,
     };

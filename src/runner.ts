@@ -164,6 +164,8 @@ export async function startRunner(
           failures = 0;
           return saved;
         }
+        // Pi resumes the entire harness on submission, including paused Chat work.
+        if (session.chat.paused) throw new HttpError(409);
         const submission = await root.submit(
           { type: 'input', content: 'Synthetic request', requestId },
           context,
