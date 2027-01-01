@@ -9,6 +9,7 @@ import { useTheme } from './use-theme.ts';
 import { localDateKey, useWorkspace } from './use-workspace.ts';
 import './workspace.css';
 import { Chat } from './chat.tsx';
+import { MemoryPage } from './memory.tsx';
 
 type Filter = Task['status'] | 'all';
 const filters: [Filter, string][] = [['open', 'Open'], ['completed', 'Completed'], ['cancelled', 'Cancelled'], ['all', 'All']];
@@ -20,7 +21,8 @@ function parseRoute(hash: string) {
     projectId, showProjects,
     projectList: hash === '#projects',
     taskList: hash === '#workspace',
-    tab: hash === '#more' ? 'More' : showProjects || hash === '#workspace' ? 'Workspace' : hash === '#today' ? 'Today' : 'Chat',
+    memory: hash === '#memory',
+    tab: hash === '#more' || hash === '#memory' ? 'More' : showProjects || hash === '#workspace' ? 'Workspace' : hash === '#today' ? 'Today' : 'Chat',
     activity: hash === '#activity',
   };
 }
@@ -92,17 +94,19 @@ function App() {
       {error && <div role="alert">{error} {data && 'Showing the last loaded data.'} {error.startsWith('Could') ? <button onClick={refresh}>Retry</button> : <a href="/">Reload</a>}</div>}
       {!data && loading && <p role="status">Loading your workspace…</p>}
       {data && <Chat visible={tab === 'Chat'} activity={route.activity} refreshId={refreshId} denied={denied}/>}
-      {data && tab !== 'Chat' && <>
+      {data && route.memory && <MemoryPage refreshId={refreshId} denied={denied}/>}
+      {data && tab !== 'Chat' && !route.memory && <>
         <div className="heading"><div>
           {project ? <a className="back" href="#projects">‹ All projects</a> : <small>{new Date(today+'T12:00').toLocaleDateString('en-US', {weekday:'long', month:'long', day:'numeric'})}</small>}
           <h1>{title}</h1>
         </div>{tab !== 'More' && <button className="primary" onClick={create}><Plus/>{route.projectList ? 'New project' : 'New task'}</button>}</div>
         {notice && <p role="status">{notice}</p>}
         {editing && <Editor initial={editing} projects={projects} close={() => setEditing(undefined)} saved={saved} denied={denied} refresh={refresh}/>}
-        {tab === 'More' ? <section className="panel"><h2>Appearance</h2><p>Choose how Pi looks on this device.</p>
+        {tab === 'More' ? <><a href="#memory" className="panel memory-link"><span>Memory<small>Manage your saved preferences</small></span><ChevronRight/></a>
+          <section className="panel"><h2>Appearance</h2><p>Choose how Pi looks on this device.</p>
           <div className="buttons">{([['System',Monitor], ['Light',Sun], ['Dark',Moon]] as const).map(([name,Icon]) =>
             <button key={name} aria-pressed={theme === name} onClick={() => setTheme(name)}><Icon/>{name}</button>)}</div>
-          <a href="/cdn-cgi/access/logout"><LogOut/>Sign out</a></section>
+          <a href="/cdn-cgi/access/logout"><LogOut/>Sign out</a></section></>
         : tab === 'Today' ? <WorkspaceLayout mobileSecondary="stack" secondary={
           <div className="panel daily-progress"><h2>Daily progress</h2><strong>{completed.length} of {total} done</strong><progress value={completed.length} max={total || 1} aria-label="Daily progress"/><p>{due.length} remaining</p><a href="#workspace">All tasks <ChevronRight/></a></div>
         }>

@@ -12,6 +12,12 @@ Each save carries a UUID `commandId`. Retry an uncertain save with the same ID a
 
 `WorkspaceLayout` reserves a 32px row above the columns for an optional NBA/NFL score strip. Mobile stacks Today's progress above tasks. Chat shows Activity alongside the conversation or through a link on narrow screens. Scores are not implemented.
 
+## Memory
+
+Use More → Memory to add, edit or forget explicit preferences across devices. Only the signed owner can access `/api/memory`. Each change checks the revision of the entire preference list, so another device’s changes require review before saving. The list holds up to 100 preferences of 500 characters each. Chat does not infer preferences or send this list to a provider.
+
+Forgetting removes a preference from active retrieval. It does not erase historical storage, earlier transcripts or copies already held by a provider.
+
 ## Interactive Chat
 
 `/api/chat` accepts a message and UUID, or a decision for a pending task. Retrying a message requires the original UUID and text. The browser refreshes the latest 20 Pi submissions and their Activity without triggering inference. Closing the tab does not cancel a run. Unsent drafts stay in memory only.
