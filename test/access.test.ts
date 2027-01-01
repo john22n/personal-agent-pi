@@ -133,20 +133,24 @@ test('Selected skills restrict task tools without granting writes or changing th
   const device = await setup(t, async () => fixture(++requests % 2 ? { title: 'Approved task' } : 'Finished'));
   const chat = await chatClient(device);
   const workspace = await workspaceClient(device);
+  const waitForStatus = (status: 'completed' | 'waiting') => t.waitFor(async () => {
+    const latest = (await chat()).runs.at(-1);
+    assert.equal(latest.status, status);
+    return latest;
+  }, { timeout: 5000 });
   for (const skills of [['reviewing-status'], ['managing-memory'], ['managing-schedules'], ['reviewing-status', 'managing-memory']]) {
     await chat({ requestId: crypto.randomUUID(), text: 'Create task', skills });
-    await t.waitFor(async () => assert.equal((await chat()).runs.at(-1).status, 'completed'));
-    assert.ok((await chat()).runs.at(-1).steps.includes('Tool failed'));
+    const run = await waitForStatus('completed');
+    assert.ok(run.steps.includes('Tool failed'));
     assert.deepEqual((await workspace()).tasks, []);
   }
   await chat({ requestId: crypto.randomUUID(), text: 'Create task', skills: ['managing-memory', 'managing-work'] });
-  await t.waitFor(async () => assert.equal((await chat()).runs.at(-1).status, 'waiting'));
-  const { decision, skills } = (await chat()).runs.at(-1);
+  const { decision, skills } = await waitForStatus('waiting');
   await device.restart();
   assert.deepEqual((await chat()).runs.at(-1).skills, skills);
   assert.deepEqual((await workspace()).tasks, []);
   await chat({ decisionId: decision.id, allow: true });
-  await t.waitFor(async () => assert.equal((await chat()).runs.at(-1).status, 'completed'));
+  await waitForStatus('completed');
   assert.equal((await workspace()).tasks[0].title, 'Approved task');
 });
 
