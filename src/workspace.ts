@@ -2,6 +2,7 @@ import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
 import { defineDoc, type Harness } from '@earendil-works/pi-durable';
 import { createHash } from 'node:crypto';
 import { HttpError, uuidV4 } from './http.ts';
+import { type CommandReceipts, findReceipt, recordReceipt } from './command-receipts.ts';
 import { countOpenTasks } from './workspace-counts.ts';
 
 type Item = { id: string; revision: number; title: string };
@@ -25,8 +26,7 @@ export const workspace = defineDoc<Workspace>({
   checkpointWhen: (_, __, info) => info.deltasSinceBase >= 31,
 });
 
-type Receipt = { commandId: string; digest: string; saved: Task | Project };
-const receipts = defineDoc<{ next: number; entries: Receipt[] }>({
+const receipts = defineDoc<CommandReceipts<{ saved: Task | Project }>>({
   kind: 'owner.workspace.receipts', version: 1, scope: 'session',
   initial: () => ({ next: 0, entries: [] }),
   checkpointWhen: (_, __, info) => info.deltasSinceBase >= 31,
@@ -80,9 +80,8 @@ export function saveWorkspace(harness: Harness, input: unknown) {
   ])).digest('hex');
   return harness.commit(async tx => {
     const recent = await tx.doc(receipts);
-    const prior = recent.entries.find(entry => entry.commandId === commandId);
+    const prior = findReceipt(recent, commandId, digest);
     if (prior) {
-      if (prior.digest !== digest) throw new HttpError(400);
       // Pi revokes the document draft when the commit callback returns.
       return { ...prior.saved };
     }
@@ -112,9 +111,7 @@ export function saveWorkspace(harness: Harness, input: unknown) {
     }
     // Leave room for the commit envelope when Pi checkpoints the entire document.
     if (Buffer.byteLength(JSON.stringify(doc)) > 512 * 1024) throw new HttpError(400);
-    // Bound receipt storage independently of workspace capacity. Older retries still hit the revision check.
-    recent.entries[recent.next] = { commandId, digest, saved };
-    recent.next = (recent.next + 1) % 16;
+    recordReceipt(recent, { commandId, digest, saved });
     return saved;
   }, context);
 }

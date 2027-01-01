@@ -2,6 +2,7 @@ import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
 import { defineDoc, type Harness } from '@earendil-works/pi-durable';
 import { createHash } from 'node:crypto';
 import { HttpError, uuidV4 } from './http.ts';
+import { type CommandReceipts, findReceipt, recordReceipt } from './command-receipts.ts';
 
 export type Memory = { revision: number; preferences: { id: string; text: string }[] };
 
@@ -11,7 +12,7 @@ export const memory = defineDoc<Memory>({
   checkpointWhen: (_, __, info) => info.deltasSinceBase >= 31,
 });
 
-const receipts = defineDoc<{ next: number; entries: { commandId: string; digest: string; revision: number }[] }>({
+const receipts = defineDoc<CommandReceipts<{ revision: number }>>({
   kind: 'owner.memory.receipts', version: 1, scope: 'session',
   initial: () => ({ next: 0, entries: [] }),
   checkpointWhen: (_, __, info) => info.deltasSinceBase >= 31,
@@ -34,8 +35,7 @@ export function saveMemory(harness: Harness, input: unknown) {
 
   return harness.commit(async tx => {
     const recent = await tx.doc(receipts);
-    const prior = recent.entries.find(entry => entry.commandId === commandId);
-    if (prior && prior.digest !== digest) throw new HttpError(400);
+    const prior = findReceipt(recent, commandId, digest);
     const doc = await tx.doc(memory);
     // A retry acknowledges the command, not a historical copy of preference text.
     if (prior) return Response.json(doc);
@@ -50,8 +50,7 @@ export function saveMemory(harness: Harness, input: unknown) {
       else doc.preferences[index].text = trimmed;
     }
     doc.revision++;
-    recent.entries[recent.next] = { commandId, digest, revision: doc.revision };
-    recent.next = (recent.next + 1) % 16;
+    recordReceipt(recent, { commandId, digest, revision: doc.revision });
     return Response.json(doc);
   }, context);
 }

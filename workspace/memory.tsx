@@ -55,6 +55,10 @@ export function MemoryPage({ refreshId, denied }: { refreshId: number; denied: (
     setDraft({ commandId: crypto.randomUUID(), action, ...item, revision: memory.revision });
   }
 
+  function reviewDraft() {
+    if (draft && memory) setDraft({ ...draft, commandId: crypto.randomUUID(), revision: memory.revision });
+  }
+
   async function save() {
     if (!draft || saving || stale) return;
     setSaving(true);
@@ -110,9 +114,9 @@ export function MemoryPage({ refreshId, denied }: { refreshId: number; denied: (
           {error && <p role="alert">{error}</p>}
           {stale && <div className="conflict" role="alert">Memory changed on another device or during a previous save.
             {current ? <p>Saved now: {current.text}</p> : draft.action !== 'add' && <p>This preference was forgotten.</p>}
-            {draft.action === 'add' ? !current && !full && <button type="button" onClick={() => setDraft({ ...draft, commandId: crypto.randomUUID(), revision: memory.revision })}>Review my addition</button>
+            {draft.action === 'add' ? !current && !full && <button type="button" onClick={reviewDraft}>Review my addition</button>
               : current && <><button type="button" onClick={() => start(draft.action, current)}>Load saved version</button>
-                {!forgetting && <button type="button" onClick={() => setDraft({ ...draft, commandId: crypto.randomUUID(), revision: memory.revision })}>Keep my draft for review</button>}</>}
+                {!forgetting && <button type="button" onClick={reviewDraft}>Keep my draft for review</button>}</>}
           </div>}
           <footer><Dialog.Close type="button">Cancel</Dialog.Close>
             {!stale && <button className="primary" disabled={!draft.text.trim()}>{saving ? 'Saving…' : forgetting ? 'Forget preference' : 'Save preference'}</button>}
