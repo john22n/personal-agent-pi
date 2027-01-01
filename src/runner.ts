@@ -143,7 +143,9 @@ export async function startRunner(
       const isChat = settings.mode === 'browser' && req.url === '/chat';
       const isMemory = settings.mode === 'browser' && req.url === '/memory';
       const isSchedules = settings.mode === 'browser' && req.url === '/schedules';
-      if (isSchedules && req.method === 'GET') return readSchedules(session.harness);
+      if (isSchedules && req.method === 'GET') {
+        return { ...await readSchedules(session.harness), paused: !!session.chat.paused };
+      }
       if (isMemory && req.method === 'GET') {
         return await session.harness.snapshot(memory, context) ?? memory.definition.initial();
       }

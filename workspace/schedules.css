@@ -2,8 +2,12 @@
 .schedule-grid { gap:32px; align-items:start; }
 .schedule-grid .task { border-radius:12px; padding:12px; }
 .schedule-detail, .schedule-detail .buttons, .schedule-editor details { margin:0; }
-.schedule-editor details label { display:block; margin-top:12px; }
-.schedule-editor footer { flex-wrap:wrap; }
+.schedule-editor fieldset { gap:10px; }
+.schedule-editor details label { display:block; margin-top:8px; }
+.schedule-editor details label:has(select) { display:inline-block; width:49%; }
+.schedule-editor details label:last-child { margin-left:2%; }
+.schedule-editor footer { flex-wrap:wrap; position:sticky; bottom:0; background:var(--panel); padding-block:4px; }
+.delivery small a { display:inline; text-decoration:underline; }
 .time-preview { margin:0; background:var(--wash); padding:12px; border-radius:12px; }
 .time-preview small { margin-top:4px; }
 .schedules .between, .weather { display:flex; align-items:center; gap:10px; }

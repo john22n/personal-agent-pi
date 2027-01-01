@@ -73,7 +73,7 @@ function DeliveryCard({ item, customize, remind }: {
 }
 
 export function ScheduleBoard({ denied, refreshId, today, manager }: Props) {
-  const [data,setData] = useState<Schedules>();
+  const [data,setData] = useState<Schedules & { paused: boolean }>();
   const [error,setError] = useState(false);
   const [notice,setNotice] = useState('');
   const [selected,select] = useState('');
@@ -89,11 +89,11 @@ export function ScheduleBoard({ denied, refreshId, today, manager }: Props) {
           signal:AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]) });
         if (controller.signal.aborted || denied(response)) return;
         if (!response.ok) throw Error();
-        const result: Schedules = await response.json();
+        const result: Schedules & { paused: boolean } = await response.json();
         if (controller.signal.aborted) return;
         setData(result);
         setError(false);
-        const due = Math.min(...result.records.map(r=>r.next ?? Infinity));
+        const due = result.paused ? Infinity : Math.min(...result.records.map(r=>r.next ?? Infinity));
         timer = window.setTimeout(load, Math.min(60000, Math.max(5000,due-Date.now()+1500)));
       } catch { if (!controller.signal.aborted) setError(true); }
     }
@@ -128,6 +128,7 @@ export function ScheduleBoard({ denied, refreshId, today, manager }: Props) {
       <button className="primary" onClick={()=>edit({initial:newRule()})}><Plus/>Schedule</button></div>}
     {editor && <ScheduleEditor {...editor} denied={denied} saved={saved} close={()=>edit(undefined)}/>}
     {notice && <p role="status">{notice}</p>}
+    {data?.paused && <p role="alert">Delivery is paused until Chat’s skill packages are restored. You can still manage schedules.</p>}
     {error && <div role="alert">Could not refresh schedules. {data && 'Showing the last loaded data.'}<button onClick={()=>reload(n=>n+1)}>Retry</button></div>}
     {!data && !error && <p>Loading schedules…</p>}
     {!manager && <div aria-live="polite">{cards}</div>}
