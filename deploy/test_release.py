@@ -92,8 +92,9 @@ def inspect_pair(cid,profile=None):
         exec(source, guard)
         for previous, new in [('initial', 'first'), ('first', 'second')]:
             current = {'Image': previous, 'Id': previous + '-id'}
-            source = release.next_guard(source, guard, current, new, new)
+            source = release.next_guard(source, guard, current, new, new, new + '-scores')
             exec(source, guard)
+            self.assertEqual(guard['SCORE_ID'], new + '-scores')
             states[current['Id']] = 'running:no'
             with self.assertRaisesRegex(RuntimeError, 'not safely stopped'):
                 guard['inspect_pair'](new)
@@ -141,5 +142,14 @@ def inspect_pair(cid,profile=None):
                 release.download({'id': 1, 'digest': 'invalid'}, folder)
             self.assertFalse((folder / 'runner.tar.gz').exists())
             digest = hashlib.sha256((folder / 'release.zip').read_bytes()).hexdigest()
-            self.assertEqual(release.download({'id': 1, 'digest': 'sha256:' + digest}, folder), image)
+            with self.assertRaisesRegex(RuntimeError, 'Unexpected release contents'):
+                release.download({'id': 1, 'digest': 'sha256:' + digest}, folder)
+            scores = 'sha256:' + 'd' * 64
+            with zipfile.ZipFile(folder / 'release.zip', 'a') as z:
+                z.writestr('scores.id', scores + '\n')
+                z.writestr('scores.tar.gz', b'scores')
+            digest = hashlib.sha256((folder / 'release.zip').read_bytes()).hexdigest()
+            self.assertEqual(release.download({'id': 1, 'digest': 'sha256:' + digest}, folder),
+                             {'runner': image, 'scores': scores})
+            self.assertEqual((folder / 'scores.tar.gz').read_bytes(), b'scores')
             self.assertEqual((folder / 'runner.tar.gz').read_bytes(), b'fixture')

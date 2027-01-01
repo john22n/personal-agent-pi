@@ -1,4 +1,4 @@
-name: Test and release runner
+name: Test and release runner and scores
 on:
   pull_request:
   push:
@@ -32,15 +32,22 @@ jobs:
       - run: go -C scores vet ./... && go -C scores test -race ./...
       - run: python3 -m unittest discover -s deploy -p 'test_*.py'
       - run: npm run build
-      - name: Build and exercise the production image against disposable storage
+      - name: Build and exercise the production images against disposable storage
         run: |
-          docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" -t pi-local .
-          sh test/docker.sh
-      - name: Export the exact tested image without a mutable tag
+          revision="org.opencontainers.image.revision=$GITHUB_SHA"
+          docker build --label "$revision" --label org.opencontainers.image.role=runner -t pi-local .
+          context=$(mktemp -d)
+          CGO_ENABLED=0 go -C scores build -trimpath -tags timetzdata -o "$context/scores" .
+          cp /etc/ssl/certs/ca-certificates.crt "$context/"
+          docker build -f scores/Dockerfile --label "$revision" --label org.opencontainers.image.role=scores -t pi-scores-local "$context"
+          sh test/docker.sh pi-local pi-scores-local
+      - name: Export the exact tested images without mutable tags
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
           docker image inspect --format '{{.Id}}' pi-local > image.id
           docker save "$(cat image.id)" | gzip -1 > runner.tar.gz
+          docker image inspect --format '{{.Id}}' pi-scores-local > scores.id
+          docker save "$(cat scores.id)" | gzip -1 > scores.tar.gz
         shell: bash
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -49,6 +56,8 @@ jobs:
           path: |
             image.id
             runner.tar.gz
+            scores.id
+            scores.tar.gz
           if-no-files-found: error
           compression-level: 0
           retention-days: 7

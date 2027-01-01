@@ -18,6 +18,7 @@ ROOT = Path('/etc/pi-release')
 STATE = Path('/var/lib/pi-release')
 WORKFLOW = 'production.yml'
 MAX_BYTES = 300 * 1024 * 1024
+IMAGE_IDS = {'runner': 'image.id', 'scores': 'scores.id'}
 
 
 def require(condition, message):
@@ -81,15 +82,20 @@ def download(artifact, folder):
     with archive.open('rb') as f:
         require('sha256:' + hashlib.file_digest(f, 'sha256').hexdigest() == artifact['digest'],
                 'Artifact checksum mismatch')
+    images = {}
     with zipfile.ZipFile(archive) as z:
-        require(sorted(z.namelist()) == ['image.id', 'runner.tar.gz'] and
-                z.getinfo('image.id').file_size < 100 and z.getinfo('runner.tar.gz').file_size <= MAX_BYTES,
+        expected = [name for role, id_file in IMAGE_IDS.items() for name in (id_file, role + '.tar.gz')]
+        require(sorted(z.namelist()) == sorted(expected) and sum(f.file_size for f in z.infolist()) <= MAX_BYTES,
                 'Unexpected release contents')
-        image = z.read('image.id').decode().strip()
-        require(re.fullmatch('sha256:[a-f0-9]{64}', image), 'Invalid image ID')
-        with z.open('runner.tar.gz') as src, (folder / 'runner.tar.gz').open('wb') as dest:
-            shutil.copyfileobj(src, dest)
-    return image
+        for role, id_file in IMAGE_IDS.items():
+            require(z.getinfo(id_file).file_size < 100, 'Oversized image ID')
+            image = z.read(id_file).decode().strip()
+            require(re.fullmatch('sha256:[a-f0-9]{64}', image), 'Invalid image ID')
+            images[role] = image
+            name = role + '.tar.gz'
+            with z.open(name) as src, (folder / name).open('wb') as dest:
+                shutil.copyfileobj(src, dest)
+    return images
 
 
 def load_image(host, archive, published):
@@ -112,22 +118,17 @@ def load_image(host, archive, published):
     raise RuntimeError('Loaded manifest missing from release')
 
 
-def switch(host, sha, image):
-    # The installed host module owns credentials, Docker isolation, origin probes and boot policy.
+def switch(host, sha, images):
+    # The installed host module owns credentials, origin probes and boot policy.
     original = host.read(host.GUARD)
     pin = host.read(host.PIN, mode=0o600)
     old = pin.decode().strip()
     guard = host.guard(original)
     host.healthy(guard, old, True)
+    paired_guard = host.score_guard(original, host.SOCKET_DIR)
     current = host.inspect(old)
-    settings = host.profile(current)
-    env = {k: settings[k] for k in [*host.FIELDS, 'HOST', 'PORT', 'CHAT_ENABLED', 'OPENAI_API_KEY']}
-    require(all(v and '\n' not in v and '\r' not in v for v in env.values()), 'Invalid runner settings')
     project = 'pi-release-' + sha + '-' + old[:12]
-    host.PROJECT, host.NAME = project, project + '-runner-1'
     require(not guard['project_id'](project), 'Candidate already exists')
-    updated = next_guard(original, guard, current, image, project)
-    new_guard = host.guard(updated)
     require_protection()
     require(head() == sha, 'Superseded release')
     inventory = STATE / 'containers.json'
@@ -135,21 +136,46 @@ def switch(host, sha, image):
     require(isinstance(managed, dict) and all(re.fullmatch('[a-f0-9]{64}', item)
             and re.fullmatch('sha256:[a-f0-9]{64}', digest)
             for item, digest in managed.items()), 'Invalid release inventory')
+    previous_scores = host.previous_scores(guard, managed)
+    settings = host.pair_settings(project, current)
     host.write(STATE / 'attempt', sha.encode())
-    cid = host.create(image, env)
-    require(host.check_candidate(cid, image, env) == 'created', 'Invalid candidate')
-    managed[cid] = image
-    host.write(inventory, json.dumps(managed).encode())
+    cid, scores = host.create_pair(project, images, settings)
+    candidates = {cid: images['runner'], scores: images['scores']}
+    updated = next_guard(paired_guard, guard, current, images['runner'], project, scores)
+    new_guard = host.guard(updated)
+    require(guard['project_id'](project) == cid, 'Ambiguous candidate')
     require(guard['inspect_pair'](old) == 'running' and host.read(host.PIN) == pin, 'Runner changed')
+    current_main = False
+    try:
+        require_protection()
+        current_main = head() == sha
+    finally:
+        # Neither candidate has ever started. Keep the deployed pair and its recovery records intact.
+        if not current_main:
+            retire(host, candidates, set())
+            (STATE / 'attempt').unlink()
+    if not current_main:
+        print('Skipped superseded release', sha, flush=True)
+        return
+    managed.update(candidates)
+    host.write(inventory, json.dumps(managed).encode())
     host.write(STATE / 'previous.guard', original)
     host.write(STATE / 'previous.id', pin)
-    host.write(host.PIN, host.BLOCK)
     try:
+        host.docker('start', scores)
+        require(host.inspect(scores)['State']['Running'], 'Scores failed to start')
+        host.write(host.PIN, host.BLOCK)
         host.stop(guard, old)
         host.docker('start', cid)
         host.healthy(new_guard, cid, True)
+        host.docker('exec', cid, 'node', '-e', '''
+            require('node:http').get({socketPath: process.env.SCORES_SOCKET, path: '/ready',
+              signal: AbortSignal.timeout(3000)}, r => process.exit(r.statusCode === 204 ? 0 : 1));
+        ''')
         for route in ('schedules', 'scores'):
             require(host.status(13100, '/api/' + route) == 401, 'Proxy route missing')
+        # Process crashes may retry, but only the boot guard can start a pair after reboot.
+        host.docker('update', '--restart=on-failure:5', scores)
         host.write(host.GUARD, updated, 0o644)
         host.write(host.PIN, (cid + '\n').encode())
         host.write(STATE / 'deployed', sha.encode())
@@ -157,12 +183,20 @@ def switch(host, sha, image):
         if isinstance(error, subprocess.TimeoutExpired) and list(error.cmd[:len(host.DOCKER)+1]) in (
                 host.DOCKER+['start'], host.DOCKER+['stop']):
             raise RuntimeError('Uncertain Docker transition; inspect both runners') from None
-        rollback(host, guard, cid, old, original, pin)
+        try:
+            rollback(host, guard, cid, old, original, pin)
+        finally:
+            try:
+                host.docker('stop', scores)
+            except (OSError, subprocess.SubprocessError):
+                print('Inspect rejected scores container; stop not confirmed.', file=sys.stderr)
         raise
+    if previous_scores:
+        host.docker('stop', previous_scores)
     (STATE / 'attempt').unlink()
     print('Deployed', sha, flush=True)
     # The rollback guard depends on its own predecessor. Never prune legacy containers.
-    keep = set(managed) & {cid, old, guard.get('PREDECESSOR')}
+    keep = set(managed) & {cid, old, guard.get('PREDECESSOR'), scores, previous_scores}
     retire(host, managed, keep)
     host.write(inventory, json.dumps({item: managed[item] for item in keep}).encode())
 
@@ -171,11 +205,20 @@ def retire(host, managed, keep):
     present = set(host.docker('ps', '-aq', '--no-trunc').splitlines())
     require(keep <= present, 'Missing recovery container')
     retired = set(managed) - keep
+    volumes = set()
     for item in retired & present:
         container = host.inspect(item)
         require(container['Image'] == managed[item] and container['State']['Status'] in ('exited', 'created'),
-                'Retired runner changed or not stopped')
+                'Retired container changed or not stopped: ' + item)
+        for mount in container.get('Mounts', []):
+            require(mount['Type'] == 'volume' and mount['Destination'] == host.SOCKET_DIR and
+                    re.fullmatch(r'pi-release-(?:[a-f0-9]{40}|[a-f0-9]{64})-[a-f0-9]{12}', mount['Name']),
+                    'Unknown release volume')
+            volumes.add(mount['Name'])
         host.docker('rm', item)
+    for volume in volumes:
+        if not host.docker('ps', '-aq', '--filter', 'volume=' + volume):
+            host.docker('volume', 'rm', volume)
     # A previous cleanup may have stopped after removing a container or its image.
     available = set(host.docker('image', 'ls', '-aq', '--no-trunc').splitlines())
     for image in {managed[item] for item in retired} & available:
@@ -186,11 +229,12 @@ def retire(host, managed, keep):
             host.docker('image', 'rm', '--no-prune', image)
 
 
-def next_guard(original, guard, current, image, project):
+def next_guard(original, guard, current, image, project, scores):
     # Preserve the host's fixed legacy checks and rotate just the immediate predecessor.
     before = f"IMAGES={{{current['Image']!r}}}\nPROJECT={guard['PROJECT']!r}\n".encode()
     after = f'IMAGES={{{image!r}}}\nPROJECT={project!r}\n'.encode()
     after += f"PREDECESSOR={current['Id']!r}\n".encode()
+    after += f'SCORE_ID={scores!r}\n'.encode()
     marker = b'def inspect_pair(cid,profile=None):\n'
     check = b'''    require(run(*DOCKER,'container','inspect','--format','{{.State.Status}}:{{.HostConfig.RestartPolicy.Name}}',PREDECESSOR)
             in ('exited:no','exited:'),'Previous runner not safely stopped')
@@ -199,6 +243,8 @@ def next_guard(original, guard, current, image, project):
         before += f"PREDECESSOR={guard['PREDECESSOR']!r}\n".encode()
     else:
         original = original.replace(marker, marker + check)
+    if 'SCORE_ID' in guard:
+        before += f"SCORE_ID={guard['SCORE_ID']!r}\n".encode()
     require(original.count(before) == 1 and original.count(marker + check) == 1, 'Unknown boot guard format')
     return original.replace(before, after)
 
@@ -236,12 +282,16 @@ def main():
     require(shutil.disk_usage(STATE).free > 2 * 1024**3, 'Insufficient staging space')
     with tempfile.TemporaryDirectory(dir=STATE) as tmp:
         folder = Path(tmp)
-        published = download(artifact, folder)
-        image = load_image(host, folder / 'runner.tar.gz', published)
-        info, = json.loads(host.docker('image', 'inspect', image))
-        require(info['Id'] == image and info['Config']['Labels']['org.opencontainers.image.revision'] == sha
-                and info['Config']['User'] == 'node' and not info['Config'].get('Volumes'), 'Image mismatch')
-        switch(host, sha, image)
+        images = {}
+        for role, published in download(artifact, folder).items():
+            image = load_image(host, folder / (role + '.tar.gz'), published)
+            info, = json.loads(host.docker('image', 'inspect', image))
+            cfg = info['Config']
+            require(info['Id'] == image and cfg['Labels']['org.opencontainers.image.revision'] == sha
+                    and cfg['Labels']['org.opencontainers.image.role'] == role, 'Image mismatch')
+            host.check_image(role, cfg)
+            images[role] = image
+        switch(host, sha, images)
 
 
 if __name__ == '__main__':
