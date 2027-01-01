@@ -43,7 +43,7 @@ def github(path, output=None):
 
 def head():
     sha = github('git/ref/heads/main')['object']['sha']
-    require(re.fullmatch('[a-f0-9]{40}', sha), 'Invalid main revision')
+    require(re.fullmatch('[a-f0-9]{40}|[a-f0-9]{64}', sha), 'Invalid main revision')
     return sha
 
 
