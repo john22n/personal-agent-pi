@@ -27,6 +27,7 @@ nav, .buttons, .refresh, .tabs { color: var(--muted); font-size: 14px; }
 [aria-current], [aria-pressed=true] { color: var(--accent); background: var(--wash); }
 main { max-width: 1040px; margin: auto; padding: 48px 32px; }
 .heading { justify-content: space-between; margin-bottom: 30px; }
+.heading > div { min-width: 0; }
 h1,h2,p { margin: 0; }
 h1 { font-size: clamp(32px,4vw,44px); letter-spacing: -.055em; line-height: 1.22; font-weight: 630; }
 h2, summary { font-size: 17px; letter-spacing: -.025em; font-weight: 650; }
@@ -35,6 +36,10 @@ small { display: block; font-size: 13px; font-weight: 450; }
 .heading small, .back { font-size: 14px; margin-bottom: 5px; color: var(--muted); }
 .back { width: fit-content; padding: 0; }
 .columns { display: grid; grid-template-columns: minmax(0,1fr) 285px; align-items: start; gap: 46px; }
+.columns > * { min-width: 0; }
+.heading:has(+ .score-strip) { margin-bottom: 0; }
+.score-strip { min-height: 32px; }
+.score-strip:not(:empty) { margin-block: 12px; }
 .panel { border: 1px solid var(--line); border-radius: 18px; background: var(--panel); padding: 22px; }
 .panel p { margin: 10px 0; white-space: pre-wrap; }
 .panel a { color: var(--accent); width: fit-content; padding-inline: 0; }
@@ -78,12 +83,15 @@ summary { padding: 12px 0; }
   .bar { padding: 7px 16px; }
   nav { position: fixed; bottom: 0; left: 0; z-index: 1; background: var(--panel); border-top: 1px solid var(--line); width: 100%; justify-content: space-around; padding: 5px 0 max(5px,env(safe-area-inset-bottom)); }
   nav a { flex-direction: column; gap: 1px; font-size: 12px; flex: 1; }
-  .heading { margin-bottom: 20px; }
-  .columns { display: flex; flex-direction: column-reverse; align-items: stretch; gap: 18px; }
+  .heading { margin-bottom: 20px; flex-wrap: wrap; }
+  .heading > div { flex: 1 1 180px; }
+  .columns { grid-template-columns: minmax(0,1fr); gap: 18px; }
+  .mobile-secondary-hide > aside { display: none; }
+  .mobile-secondary-stack > aside { grid-row: 1; }
   .panel { padding: 16px; }
-  aside.panel { display: grid; grid-template-columns: 1fr auto; padding: 0; border: 0; background: none; }
-  aside.panel h2, aside.panel a { display: none; }
-  aside.panel strong, aside.panel p { margin: 0; font-size: 14px; }
-  progress { grid-column: 1 / -1; grid-row: 2; }
+  .daily-progress { display: grid; grid-template-columns: 1fr auto; padding: 0; border: 0; background: none; }
+  .daily-progress h2, .daily-progress a { display: none; }
+  .daily-progress strong, .daily-progress p { margin: 0; font-size: 14px; }
+  .daily-progress progress { grid-column: 1 / -1; grid-row: 2; }
   .buttons button { padding: 7px; font-size: 13px; }
 }

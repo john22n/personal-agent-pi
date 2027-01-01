@@ -4,15 +4,17 @@ import type { Project, Task } from '../src/workspace.ts';
 
 type Item = Task | Project;
 
-export function Editor({ initial, projects, close, saved, denied }: {
+export function Editor({ initial, projects, close, saved, denied, refresh }: {
   initial: Item;
   projects: Project[];
+  refresh: () => Promise<void>;
   close: () => void;
   saved: (record: Item) => void;
   denied: (response: Response) => boolean;
 }) {
   const [opener] = useState(() => document.activeElement as HTMLElement);
   const [draft, setDraft] = useState(initial);
+  const [commandId, setCommandId] = useState(() => crypto.randomUUID());
   const [current, setCurrent] = useState<Item>();
   const [warning, setWarning] = useState<number>();
   const [pending, setPending] = useState(false);
@@ -20,6 +22,7 @@ export function Editor({ initial, projects, close, saved, denied }: {
   const kind = 'due' in draft ? 'task' : 'project';
 
   function edit(record: Item) {
+    setCommandId(crypto.randomUUID());
     setDraft(record);
     setWarning(undefined);
     setError('');
@@ -32,7 +35,7 @@ export function Editor({ initial, projects, close, saved, denied }: {
       const response = await fetch('/api/workspace', {
         method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(15000),
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ kind, record: draft, confirmOpen: warning }),
+        body: JSON.stringify({ commandId, kind, record: draft, confirmOpen: warning }),
       });
       if (denied(response)) return;
       if (response.status === 400) {
@@ -41,6 +44,8 @@ export function Editor({ initial, projects, close, saved, denied }: {
       }
       const result = await response.json();
       if (response.status === 409) {
+        setCommandId(crypto.randomUUID());
+        if (result.current) void refresh();
         setCurrent(result.current);
         setWarning(result.open);
       } else if (response.ok && result.id === draft.id) {
@@ -65,6 +70,8 @@ export function Editor({ initial, projects, close, saved, denied }: {
             {'due' in draft ? <>
               <label>Project<select value={draft.projectId ?? ''} onChange={e => edit({...draft, projectId:e.target.value || null})}>
                 <option value="">Unassigned</option>
+                {draft.projectId && !projects.some(p => p.id === draft.projectId) &&
+                  <option value={draft.projectId}>Assigned project (name unavailable)</option>}
                 {projects.map(p => <option key={p.id} value={p.id}>{p.title}{p.archived && ' (archived)'}</option>)}
               </select></label>
               <label>Due date<input type="date" max="9999-12-31" value={draft.due} onChange={e => edit({...draft, due:e.target.value})}/></label>
@@ -88,10 +95,10 @@ export function Editor({ initial, projects, close, saved, denied }: {
               <button type="button" onClick={() => { edit(current); setCurrent(undefined); }}>Load saved version</button>
               <button type="button" onClick={() => { edit({...draft, revision:current.revision}); setCurrent(undefined); }}>Keep my draft for review</button>
             </div>}
-            {warning !== undefined && <p role="alert">{warning} open {warning === 1 ? 'task remains' : 'tasks remain'} in this project. Tasks and reminders will stay unchanged.</p>}
+            {warning !== undefined && <p role="alert">{warning} open {warning === 1 ? 'task remains' : 'tasks remain'} in this project. Tasks will stay unchanged.</p>}
             <footer><Dialog.Close type="button">Cancel</Dialog.Close>
               {warning !== undefined ? <button type="button" className="primary" onClick={save}>Confirm and save</button>
-                : <button className="primary" disabled={!!current || !draft.title.trim()}>{pending ? 'Saving…' : 'Save '+kind}</button>}
+                : !current && <button className="primary" disabled={!draft.title.trim()}>{pending ? 'Saving…' : 'Save '+kind}</button>}
             </footer>
           </fieldset>
         </form>

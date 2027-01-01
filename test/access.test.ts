@@ -64,7 +64,8 @@ async function workspaceClient(device: Awaited<ReturnType<typeof setup>>) {
   const send = device();
   const headers = { [assertion]: await sign(), origin };
   return async (input?: unknown, expected: number | 'raw' = 200) => {
-    const response = await send('/workspace', headers, JSON.stringify(input));
+    const command = input && typeof input === 'object' ? { commandId: crypto.randomUUID(), ...input } : input;
+    const response = await send('/workspace', headers, JSON.stringify(command));
     if (expected === 'raw') return response;
     assert.equal(response.status, expected);
     return JSON.parse(response.text);
@@ -118,27 +119,43 @@ test('workspace warns on project completion and archive without moving or closin
   const created = await save({ kind: 'project', record: project });
   assert.deepEqual(created, { ...project, revision: 1 });
   const open = await other({ kind: 'task', record: { ...task, projectId: created.id, due: '2028-02-29' } });
+  const cancelled = await other({ kind: 'task', record: { ...task, id: crypto.randomUUID(), projectId: created.id, status: 'cancelled' } });
+  const completed = await other({ kind: 'task', record: { ...task, id: crypto.randomUUID(), projectId: created.id, status: 'completed' } });
   const complete = { kind: 'project', record: { ...created, status: 'completed' } };
   assert.deepEqual(await save(complete, 409), { open: 1 });
   const extra = await other({ kind: 'task', record: { ...task, id: crypto.randomUUID(), projectId: created.id } });
   assert.deepEqual(await save({ ...complete, confirmOpen: 1 }, 409), { open: 2 });
   const done = await save({ ...complete, confirmOpen: 2 });
   assert.deepEqual(done, { ...complete.record, revision: 2 });
+  assert.deepEqual((await other()).tasks, [open, cancelled, completed, extra]);
   assert.deepEqual(await other(complete, 409), { current: done });
   const moved = await other({ kind: 'task', record: { ...extra, projectId: null } });
   const archive = { kind: 'project', record: { ...done, archived: true } };
   assert.deepEqual(await save(archive, 409), { open: 1 });
   const archived = await save({ ...archive, confirmOpen: 1 });
   await device.restart();
-  assert.deepEqual(await other(), { projects: [archived], tasks: [open, { ...extra, projectId: null, revision: 2 }] });
+  assert.deepEqual(await other(), { projects: [archived], tasks: [open, cancelled, completed, { ...extra, projectId: null, revision: 2 }] });
   const restored = await save({ kind: 'project', record: { ...archived, archived: false, status: 'active' } });
   assert.deepEqual(restored, { ...created, status: 'active', revision: 4 });
-  const completed = await other({ kind: 'task', record: { ...moved, status: 'completed', completedAt: 'fake' } });
-  assert.equal(new Date(completed.completedAt).toISOString(), completed.completedAt);
-  const edited = await other({ kind: 'task', record: { ...completed, title: 'Edited', completedAt: null } });
-  assert.equal(edited.completedAt, completed.completedAt);
-  const cancelled = await other({ kind: 'task', record: { ...edited, status: 'cancelled' } });
-  assert.equal(cancelled.completedAt, null);
+  assert.deepEqual((await other()).tasks, [open, cancelled, completed, moved]);
+  const finished = await other({ kind: 'task', record: { ...moved, status: 'completed', completedAt: 'fake' } });
+  assert.equal(new Date(finished.completedAt).toISOString(), finished.completedAt);
+  const edited = await other({ kind: 'task', record: { ...finished, title: 'Edited', completedAt: null } });
+  assert.equal(edited.completedAt, finished.completedAt);
+  const cancelledAfterEdit = await other({ kind: 'task', record: { ...edited, status: 'cancelled' } });
+  assert.equal(cancelledAfterEdit.completedAt, null);
+});
+
+test('an uncertain save replays its original result across restart without overwriting a later edit', async (t) => {
+  const device = await setup(t);
+  const save = await workspaceClient(device);
+  const command = { commandId: crypto.randomUUID(), kind: 'task', record: { ...task, status: 'completed' } };
+  const original = await save(command);
+  const changed = await save({ kind: 'task', record: { ...original, title: 'Updated' } });
+  await device.restart();
+  assert.deepEqual(await save(command), original);
+  await save({ ...command, record: changed }, 400);
+  assert.deepEqual(await save(), { tasks: [changed], projects: [] });
 });
 
 test('workspace rejects duplicate creates and stale edits across devices and runner replacement', async (t) => {
