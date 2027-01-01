@@ -80,6 +80,16 @@ def inspect_pair(cid,profile=None):
                 guard['inspect_pair'](previous)
 
     @patch('release.github')
+    def test_main_accepts_only_full_git_object_ids(self, github):
+        for sha in ('a1' * 20, 'b2' * 32):
+            github.return_value = {'object': {'sha': sha}}
+            self.assertEqual(release.head(), sha)
+        for sha in ('a' * 39, 'a' * 41, 'a' * 63, 'a' * 65, 'g' * 64):
+            github.return_value = {'object': {'sha': sha}}
+            with self.assertRaisesRegex(RuntimeError, 'Invalid main revision'):
+                release.head()
+
+    @patch('release.github')
     def test_only_current_successful_main_push_can_supply_an_image(self, github):
         sha = 'a' * 40
         run = dict(id=7, head_branch='main', head_sha=sha, event='push', run_attempt=2,
