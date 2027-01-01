@@ -22,6 +22,13 @@ comma-separated list of provider team IDs. Only the date, zone, league,
 conditional validator and provider authentication go upstream. Favorites stay
 local. No automatic fallback or background polling runs.
 
+Chat and Today share a compact ticker. The scoreboard's stars override the
+server's per-team defaults on this device, and its timezone selector changes
+display times only. The server timezone still defines the schedule day. The
+browser saves these preferences locally, never in model context or upstream.
+Use previous/next, swipe, or pause the five-second rotation. Reduced motion
+starts paused. Opening the scoreboard stops rotation but keeps results fresh.
+
 ## Response contract
 
 `source`, `timezone`, `leagues.nba`, `leagues.nfl` and one ordered `games` array

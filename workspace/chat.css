@@ -1,6 +1,6 @@
 .chat-page { max-width: 1170px; padding-block: 32px 18px; }
 .chat-grid { display: grid; grid-template-columns: minmax(0,1fr) 300px; gap: 16px 5%; }
-.conversation { display: flex; flex-direction: column; height: calc(100dvh - 120px); min-height: 460px; }
+.conversation { display: flex; flex-direction: column; height: calc(100dvh - 120px - var(--ticker-height, 0px)); min-height: 460px; }
 .chat-title, .chat-title h2, .reply, .decision > div, .skill-tools, .chat-offline { display:flex; align-items:center; gap:10px; }
 .chat-title { justify-content: space-between; margin-bottom: 18px; }
 .chat-title h1 { font-size: 34px; }
@@ -59,7 +59,7 @@
   nav a { padding-inline: 3px; }
   .chat-page { padding: 12px 16px calc(78px + env(safe-area-inset-bottom)); }
   .chat-grid { display: block; }
-  .conversation { height: calc(100dvh - 150px - env(safe-area-inset-bottom)); min-height: 410px; }
+  .conversation { height: calc(100dvh - 150px - env(safe-area-inset-bottom) - var(--ticker-height, 0px)); min-height: 410px; }
   .chat-title { margin-bottom: 8px; }
   .chat-title a { display: flex; }
   .run-panel > a { display: flex; }

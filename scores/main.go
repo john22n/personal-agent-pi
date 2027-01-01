@@ -79,7 +79,8 @@ func (b *board) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		for _, g := range l.Games {
 			age := now.Sub(g.Updated)
 			g.Live = g.Live && l.State == "ok" && age >= 0 && age < 90*time.Second
-			g.Favorite = b.favorites[g.HomeID] || b.favorites[g.AwayID]
+			g.HomeFavorite, g.AwayFavorite = b.favorites[g.HomeID], b.favorites[g.AwayID]
+			g.Favorite = g.HomeFavorite || g.AwayFavorite
 			games = append(games, g)
 		}
 	}

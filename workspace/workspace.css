@@ -37,9 +37,6 @@ small { display: block; font-size: 13px; font-weight: 450; }
 .back { width: fit-content; padding: 0; }
 .columns { display: grid; grid-template-columns: minmax(0,1fr) 285px; align-items: start; gap: 46px; }
 .columns > * { min-width: 0; }
-.heading:has(+ .score-strip) { margin-bottom: 0; }
-.score-strip { min-height: 32px; }
-.score-strip:not(:empty) { margin-block: 12px; }
 .panel { border: 1px solid var(--line); border-radius: 18px; background: var(--panel); padding: 22px; }
 .panel p { margin: 10px 0; white-space: pre-wrap; }
 .panel a { color: var(--accent); width: fit-content; padding-inline: 0; }

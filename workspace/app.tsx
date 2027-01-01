@@ -11,6 +11,7 @@ import './workspace.css';
 import { Chat } from './chat.tsx';
 import { MemoryPage } from './memory.tsx';
 import { ScheduleBoard } from './schedules.tsx';
+import { Scores } from './scores.tsx';
 
 type Filter = Task['status'] | 'all';
 const filters: [Filter, string][] = [['open', 'Open'], ['completed', 'Completed'], ['cancelled', 'Cancelled'], ['all', 'All']];
@@ -95,6 +96,7 @@ function App() {
     <main className={tab === 'Chat' ? 'chat-page' : undefined}>
       {error && <div role="alert">{error} {data && 'Showing the last loaded data.'} {error.startsWith('Could') ? <button onClick={refresh}>Retry</button> : <a href="/">Reload</a>}</div>}
       {!data && loading && <p role="status">Loading your workspace…</p>}
+      {data && (tab === 'Today' || tab === 'Chat') && <Scores denied={denied} refreshId={refreshId}/>}
       {data && <Chat visible={tab === 'Chat'} activity={route.activity} refreshId={refreshId} denied={denied}/>}
       {data && route.memory && <MemoryPage refreshId={refreshId} denied={denied}/>}
       {data && route.schedules && <ScheduleBoard manager today={today} refreshId={refreshId} denied={denied}/>}

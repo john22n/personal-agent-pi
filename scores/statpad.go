@@ -62,8 +62,10 @@ type game struct {
 	Start      *time.Time    `json:"scheduled_at"`
 	Updated    time.Time     `json:"updated_at"`
 	situation
-	Favorite bool `json:"favorite"`
-	Live     bool `json:"live"`
+	HomeFavorite bool `json:"home_favorite"`
+	AwayFavorite bool `json:"away_favorite"`
+	Favorite     bool `json:"favorite"`
+	Live         bool `json:"live"`
 }
 
 type liveState struct {
