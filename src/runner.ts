@@ -13,7 +13,8 @@ import { memory, saveMemory } from './memory.ts';
 import { loadSkills } from './runtime-skills.ts';
 import { chatProvider, type ChatConfig } from './chat-provider.ts';
 import { openChat } from './chat.ts';
-import { taskTool, workspaceExtension } from './chat-approval.ts';
+import { workspaceExtension } from './chat-approval.ts';
+import { readSchedules, saveSchedule, scheduleExtension } from './schedules.ts';
 import type { SkillCatalog } from './chat-skills.ts';
 
 function validRequestId(value: unknown): value is string {
@@ -25,9 +26,15 @@ async function openSession(url: string, token: string, owner: RunnerOwnership, c
   const registry = createRegistry();
   const extension = workspaceExtension(() => harness, !!chatConfig, skills);
   registry.install(extension);
-  // The approval gate lives inside this exact tool, not in a separately selectable hook.
-  const owners = registry.snapshot().tools().filter(({ tool }) => tool.name === taskTool);
-  if (owners.length !== 1 || owners[0].extension !== extension) throw new Error(`Missing or conflicting ${taskTool} gate`);
+  // Approval gates live inside these exact tools, not in separately selectable hooks.
+  for (const expected of extension.tools ?? []) {
+    const owners = registry.snapshot().tools().filter(({ tool }) => tool.name === expected.name);
+    if (owners.length !== 1 || owners[0].extension !== extension || owners[0].tool !== expected) {
+      throw new Error(`Missing or conflicting ${expected.name} gate`);
+    }
+  }
+  let chat: Awaited<ReturnType<typeof openChat>>;
+  registry.install(scheduleExtension(() => chat.read()));
   const storage = await connect(url, token, owner);
   const models = createModels();
   const faux = fauxProvider();
@@ -61,7 +68,7 @@ async function openSession(url: string, token: string, owner: RunnerOwnership, c
     if ((selected !== undefined && (!Array.isArray(selected) || selected.length)) || agent.extensions.length || agent.tools.length) {
       throw new Error('Synthetic conversation must be tool-free');
     }
-    const chat = await openChat(harness, storage, !!chatConfig, extension, skills);
+    chat = await openChat(harness, storage, !!chatConfig, extension, skills);
     if (!chat.paused) harness.resume();
     return { harness, root, storage, chat };
   } catch (error) {
@@ -135,6 +142,8 @@ export async function startRunner(
       const isWorkspace = settings.mode === 'browser' && req.url === '/workspace';
       const isChat = settings.mode === 'browser' && req.url === '/chat';
       const isMemory = settings.mode === 'browser' && req.url === '/memory';
+      const isSchedules = settings.mode === 'browser' && req.url === '/schedules';
+      if (isSchedules && req.method === 'GET') return readSchedules(session.harness);
       if (isMemory && req.method === 'GET') {
         return await session.harness.snapshot(memory, context) ?? memory.definition.initial();
       }
@@ -149,7 +158,7 @@ export async function startRunner(
         if (!record) throw new HttpError(404);
         return record;
       }
-      const isBrowserCommand = isWorkspace || isChat || isMemory;
+      const isBrowserCommand = isWorkspace || isChat || isMemory || isSchedules;
       if (req.method !== 'POST' || (!isBrowserCommand && req.url !== '/requests')) throw new HttpError(404);
       const input = await body(req, isBrowserCommand ? 16 * 1024 : 1024);
       const requestId = input?.requestId;
@@ -159,7 +168,7 @@ export async function startRunner(
       const result = tail.then(async () => {
         if (active !== session) throw new HttpError(503);
         if (isBrowserCommand) {
-          const save = isMemory ? saveMemory : saveWorkspace;
+          const save = isSchedules ? saveSchedule : isMemory ? saveMemory : saveWorkspace;
           const saved = isChat ? await session.chat.submit(input) : await save(session.harness, input);
           failures = 0;
           return saved;
