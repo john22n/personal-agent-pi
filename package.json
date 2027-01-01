@@ -12,7 +12,8 @@
     "test:worker": "tsc -p worker && TEST_STORAGE=worker node --test test/access.test.ts test/chat-provider.test.ts test/conformance.test.ts test/runner.test.ts test/schedules.test.ts test/transport.test.ts test/worker.cases.ts",
     "benchmark": "node benchmark.ts",
     "storage": "node src/storage.ts",
-    "start": "node src/runner.ts"
+    "start": "node src/runner.ts",
+    "prepare": "husky"
   },
   "dependencies": {
     "@earendil-works/chord": "1.12.0",
@@ -29,8 +30,11 @@
     "@types/react": "19.3.4",
     "@types/react-dom": "19.3.0",
     "esbuild": "0.28.2",
+    "husky": "9.1.7",
+    "lint-staged": "17.7.1",
     "lucide-react": "1.96.0",
     "miniflare": "5.20261217.1",
+    "prettier": "3.10.3",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "typescript": "7.1.2",

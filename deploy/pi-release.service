@@ -1,0 +1,18 @@
+[Unit]
+Description=Deploy the verified Pi runner from the current main branch
+After=network-online.target docker.service nginx.service pi-agent-tunnel.service
+ConditionPathExists=/etc/pi-release/token
+
+[Service]
+Type=oneshot
+StateDirectory=pi-release
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 -IB /etc/pi-release/release.py
+TimeoutStartSec=25min
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/usr/local/lib/pi-agent-boot
