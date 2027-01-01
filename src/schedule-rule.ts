@@ -1,6 +1,6 @@
 import { bool, obj, oneOf, opt, str } from '@earendil-works/pi-schema';
 import { resolveTime } from './schedule-time.ts';
-import type { Rule } from './schedule-types.ts';
+import { validOptionalCity, type Rule } from './schedule-types.ts';
 import { titleLimit, validTitle } from './workspace.ts';
 
 export const proposalFields = {
@@ -14,8 +14,9 @@ export const ruleFields = {
 };
 
 /** Pure domain checks shared by direct saves and owner-approved Chat proposals. */
-export function validScheduleRule(rule: Rule) {
+export function validScheduleRule(rule: Rule, cancel = false) {
   return validTitle(rule.title) &&
+    (cancel || !rule.preferences || validOptionalCity(rule.preferences.city)) &&
     (rule.kind === 'brief' ? rule.daily : rule.preferences === undefined) &&
     Number.isFinite(resolveTime(rule.date, rule.time, rule.zone));
 }

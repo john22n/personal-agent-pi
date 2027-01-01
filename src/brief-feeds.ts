@@ -1,6 +1,14 @@
 import { env } from 'node:process';
+import { Temporal } from '@js-temporal/polyfill';
 import { localDay } from './schedule-time.ts';
-import { teams, type Feeds, type Game, type Preferences } from './schedule-types.ts';
+import { teams, validOptionalCity, type Feeds, type Game, type LeagueSnapshot, type Preferences } from './schedule-types.ts';
+
+// Independent budgets preserve healthy sources: 2 * 1900 + 256 + 26 bytes
+// for the JSON object and its keys stays below the 4096-byte feeds limit.
+function bounded<T>(value: T, maxBytes: number): T {
+  if (new TextEncoder().encode(JSON.stringify(value)).byteLength > maxBytes) throw new Error('Oversized snapshot');
+  return value;
+}
 
 const paths = new Set([
   'https://geocoding-api.open-meteo.com/v1/search',
@@ -24,7 +32,7 @@ function array(value: unknown): unknown[] {
   return value;
 }
 
-async function json(url: URL): Promise<Record<string, unknown>> {
+async function fetchSourceJson(url: URL): Promise<Record<string, unknown>> {
   if (!paths.has(url.origin + url.pathname)) throw new Error('Unapproved endpoint');
   const maxBytes = url.hostname === 'site.api.espn.com' ? 2_097_152 : 65_536;
   const controller = new AbortController();
@@ -75,10 +83,10 @@ const conditions: Record<number, string> = {
 };
 
 async function weather(city: string, zone: string, now: number): Promise<Feeds['weather']> {
-  if (city.length < 2 || city.length > 100 || /[\u0000-\u001f]/u.test(city)) throw new Error('Invalid city');
+  if (!validOptionalCity(city) || city.trim().length > 100) throw new Error('Invalid city');
   const geocoding = new URL('https://geocoding-api.open-meteo.com/v1/search');
-  geocoding.search = new URLSearchParams({ name: city, count: '1', language: 'en', format: 'json' }).toString();
-  const location = object(array((await json(geocoding)).results)[0]);
+  geocoding.search = new URLSearchParams({ name: city.trim(), count: '1', language: 'en', format: 'json' }).toString();
+  const location = object(array((await fetchSourceJson(geocoding)).results)[0]);
   const latitude = number(location.latitude, -90, 90);
   const longitude = number(location.longitude, -180, 180);
   const today = localDay(now, zone);
@@ -88,7 +96,7 @@ async function weather(city: string, zone: string, now: number): Promise<Feeds['
     temperature_unit: 'celsius', current: 'temperature_2m,weather_code',
     daily: 'temperature_2m_max,temperature_2m_min', start_date: today, end_date: today,
   }).toString();
-  const result = await json(forecast);
+  const result = await fetchSourceJson(forecast);
   const current = object(result.current);
   const daily = object(result.daily);
   const units = object(result.current_units);
@@ -100,7 +108,7 @@ async function weather(city: string, zone: string, now: number): Promise<Feeds['
   const low = number(array(daily.temperature_2m_min)[0], -100, 70);
   const code = number(current.weather_code, 0, 99);
   if (high < low || !conditions[code]) throw new Error('Invalid weather');
-  return { at, degrees: number(current.temperature_2m, -100, 70), high, low, conditions: conditions[code] };
+  return bounded({ at, degrees: number(current.temperature_2m, -100, 70), high, low, conditions: conditions[code] }, 256);
 }
 
 function text(value: unknown): string {
@@ -115,8 +123,10 @@ function dateOffset(date: string, days: number): string {
 function parseGame(value: unknown, league: 'nba' | 'nfl'): { id: string; game: Game } {
   const event = object(value);
   const startText = text(event.date);
-  if (!/^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:\d{2})$/.test(startText)) throw new Error('Missing time offset');
-  const start = number(Date.parse(startText), 0, 8.64e15);
+  if (!/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,9})?)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.test(startText)) throw new Error('Invalid timestamp');
+  // Date.parse normalizes impossible dates such as February 30 into March.
+  Temporal.PlainDate.from(startText.slice(0, 10));
+  const start = number(Temporal.Instant.from(startText).epochMilliseconds, 0, 8.64e15);
   const competitions = array(event.competitions);
   if (competitions.length !== 1) throw new Error('Invalid competition');
   const competitors = array(object(competitions[0]).competitors).map(object);
@@ -150,7 +160,7 @@ function parseGame(value: unknown, league: 'nba' | 'nfl'): { id: string; game: G
   return { id: text(event.id), game };
 }
 
-async function sports(league: 'nba' | 'nfl', preference: string, zone: string, now: number): Promise<NonNullable<Feeds['nba']>> {
+async function sports(league: 'nba' | 'nfl', preference: string, zone: string, now: number): Promise<LeagueSnapshot> {
   if (preference.length > 100) throw new Error('Invalid favorites');
   const favorites = [...new Set(preference.split(',').map(team => team.trim().toUpperCase()))];
   if (favorites.length > 5 || favorites.some(team => !teams[league].has(team))) throw new Error('Unknown favorite');
@@ -160,7 +170,7 @@ async function sports(league: 'nba' | 'nfl', preference: string, zone: string, n
   const url = new URL(`https://site.api.espn.com/apis/site/v2/sports/${league === 'nba' ? 'basketball/nba' : 'football/nfl'}/scoreboard`);
   // Pad date buckets for owners whose local day crosses the provider's day boundary.
   url.search = new URLSearchParams({ dates: `${dateOffset(today, -2).replaceAll('-', '')}-${dateOffset(today, 15).replaceAll('-', '')}`, limit: '200' }).toString();
-  const result = await json(url);
+  const result = await fetchSourceJson(url);
   const events = array(result.events);
   if (events.length >= 200) throw new Error('Possibly truncated scoreboard');
   const parsed = events.map(event => parseGame(event, league));
@@ -176,7 +186,7 @@ async function sports(league: 'nba' | 'nfl', preference: string, zone: string, n
     const next = games.find(game => (game.home === favorite || game.away === favorite) && game.start >= now && localDay(game.start, zone) <= end && (game.status === 'scheduled' || game.status === 'delayed'));
     if (next) selected.add(next);
   }
-  return { at: Date.now(), games: [...selected].sort((a, b) => a.start - b.start) };
+  return bounded({ at: Date.now(), games: [...selected].sort((a, b) => a.start - b.start) }, 1900);
 }
 
 /** Server-only, opt-in optional sources. Never pass workspace or model context here. */
@@ -189,7 +199,7 @@ export async function readFeeds(preferences: Preferences, zone: string, now: num
   try { localDay(now, zone); } catch { return feeds; }
   const pending: Promise<void>[] = [];
   if (preferences.city.trim()) {
-    pending.push(weather(preferences.city.trim(), zone, now).then(value => { feeds.weather = value; }).catch(() => {}));
+    pending.push(weather(preferences.city, zone, now).then(value => { feeds.weather = value; }).catch(() => {}));
   }
   if (env.BRIEF_ESPN_ENABLED === '1') for (const league of ['nba', 'nfl'] as const) {
     if (preferences[league].trim()) pending.push(sports(league, preferences[league], zone, now).then(value => { feeds[league] = value; }).catch(() => {}));

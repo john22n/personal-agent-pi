@@ -36,7 +36,8 @@ async function runtime(t: TestContext, call: Parameters<typeof fixture>[0] = { t
       const registry = createRegistry();
       const extension = workspaceExtension(() => harness!, enabled, skills);
       registry.install(extension);
-      registry.install(scheduleExtension(() => channel!.read()));
+      const scheduler = scheduleExtension(() => channel!.read());
+      registry.install(scheduler.extension);
       const models = createModels();
       models.setProvider(chatProvider({ apiKey: 'fixture', async fetch(_url, init) {
         payloads.push(String(init?.body));
@@ -49,7 +50,7 @@ async function runtime(t: TestContext, call: Parameters<typeof fixture>[0] = { t
       } }, context);
       await harness.root(context, { agent: { extensions: [] } });
       channel = await openChat(harness, storage, enabled, extension, skills);
-      if (!channel.paused) harness.resume();
+      if (!channel.paused) scheduler.resume(harness);
       return { harness, storage, channel };
     },
   };
@@ -110,12 +111,14 @@ test('Only the owner-confirmed schedule is saved, and only Status can read it', 
   const { id: decisionId, schedule } = (await ask(['managing-schedules'], 'waiting')).decision!;
   for (const edit of [{ id: crypto.randomUUID() }, { revision: 1 }, { zone: 'Unknown' }, { cancel: true },
     { kind: 'brief', daily: true, preferences: { city: 'x'.repeat(81), nba: '', nfl: '' } }]) {
-    await assert.rejects(channel.submit({ decisionId, allow: true, schedule: { ...schedule, ...edit } }), { status: 400 });
+    await assert.rejects(channel.submit({ decisionId, allow: true, schedule: { ...schedule, ...edit }, next: Date.UTC(2035, 5, 1, 9) }), { status: 400 });
   }
   await assert.rejects(channel.submit({ decisionId, allow: false, schedule }), { status: 400 });
   assert.deepEqual((await readSchedules(harness)).records, []);
   const edited = { ...schedule!, title: 'Water ferns', time: '10:30' };
-  await channel.submit({ decisionId, allow: true, schedule: edited });
+  await assert.rejects(channel.submit({ decisionId, allow: true, schedule: edited }), { status: 400 });
+  await assert.rejects(channel.submit({ decisionId, allow: true, schedule: edited, next: Date.UTC(2035, 5, 1, 9) }), { status: 400 });
+  await channel.submit({ decisionId, allow: true, schedule: edited, next: Date.UTC(2035, 5, 1, 10, 30) });
   await t.waitFor(async () => assert.equal((await channel.read()).runs.at(-1)?.status, 'completed'));
   assert.ok((await channel.read()).runs.at(-1)?.steps.includes('Schedule saved'));
   assert.deepEqual((await readSchedules(harness)).records, [

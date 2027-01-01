@@ -4,7 +4,7 @@ import {
   type ConversationId, type Harness,
   type LiveState, type Storage, type ToolExecutionApi, type ToolExecutionResult,
 } from '@earendil-works/pi-durable';
-import { bool, compile, lit, obj, opt, str } from '@earendil-works/pi-schema';
+import { bool, compile, int, lit, obj, opt, str } from '@earendil-works/pi-schema';
 import { readSchedules, saveSchedule } from './schedules.ts';
 import { resolveTime } from './schedule-time.ts';
 import { proposalFields, ruleFields, validScheduleRule } from './schedule-rule.ts';
@@ -27,7 +27,7 @@ export type Preview = { id: string; title: string } & (
 const scheduleSchema = obj({ ...ruleFields, id: str(), revision: lit(0) });
 const validRule = compile(scheduleSchema).check;
 export const decision = defineSignal({ name: 'owner.create_task', version: 1,
-  schema: obj({ allow: bool(), schedule: opt(scheduleSchema) }) });
+  schema: obj({ allow: bool(), schedule: opt(scheduleSchema), next: opt(int()) }) });
 
 export function approvedRule(value: unknown, id: string) {
   if (!validRule(value) || value.id !== id || !validScheduleRule(value)) return;
@@ -48,7 +48,7 @@ async function approval(api: ToolExecutionApi, ctx: Context, preview: (id: strin
   if (api.now() >= until) return { kind: 'denied' } as const;
   if (!answer) return { kind: 'sleep', until, signals: [decision.key(key)] } as const;
   if (answer.kind !== 'value' || !answer.value.allow) return { kind: 'denied' } as const;
-  return { kind: 'approved', preview: checked, schedule: answer.value.schedule } as const;
+  return { kind: 'approved', preview: checked, schedule: answer.value.schedule, next: answer.value.next } as const;
 }
 
 export function workspaceExtension(session: () => Harness, enabled: boolean, catalog?: SkillCatalog) {
@@ -106,9 +106,9 @@ export function workspaceExtension(session: () => Harness, enabled: boolean, cat
         if (answer.kind === 'sleep') return answer;
         if (answer.kind !== 'approved') return failure(answer.kind);
         const { id } = answer.preview;
-        const record = approvedRule(answer.schedule ?? answer.preview.schedule, id);
-        if (!record) return failure('invalid');
-        const saved = await saveSchedule(session(), { commandId: id, record });
+        const record = approvedRule(answer.schedule, id);
+        if (!record || answer.next !== resolveTime(record.date, record.time, record.zone)) return failure('invalid');
+        const saved = await saveSchedule(session(), { commandId: id, record, next: answer.next });
         if (saved instanceof Response) return failure('rejected');
         const summary = { title: saved.title, kind: saved.kind, date: saved.date, time: saved.time,
           zone: saved.zone, daily: saved.daily, next: saved.next };

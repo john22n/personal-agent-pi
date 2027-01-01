@@ -29,6 +29,9 @@ test('optional feeds make no requests by default or for blank preferences', asyn
   assert.deepEqual(await readFeeds({ city: 'Example City', nba: 'BOS', nfl: 'NE' }, 'UTC', now), { weather: null, nba: null, nfl: null });
   process.env.BRIEF_FEEDS_ENABLED = '1';
   assert.deepEqual(await readFeeds({ city: ' ', nba: '', nfl: '\t' }, 'UTC', now), {});
+  for (const city of ['A\u007fB', 'A\u0085B', ' A']) {
+    assert.deepEqual(await readFeeds({ city, nba: '', nfl: '' }, 'UTC', now), { weather: null });
+  }
   assert.equal(fetch.mock.callCount(), 0);
 });
 
@@ -278,5 +281,65 @@ test('contradictory completion and status flags cannot masquerade as valid games
     t.mock.method(globalThis, 'fetch', async () => Response.json({ events: [event] }));
     assert.deepEqual(await readFeeds({ city: '', nba: 'BOS', nfl: '' }, 'UTC', now), { nba: null });
     t.mock.restoreAll();
+  }
+});
+
+function weatherResponse(url: URL) {
+  if (url.hostname === 'geocoding-api.open-meteo.com') return Response.json({ results: [{ latitude: 0, longitude: 0 }] });
+  if (url.hostname === 'api.open-meteo.com') return Response.json(weather());
+}
+
+test('impossible calendar dates and normalized times isolate only the malformed league', async t => {
+  enable(t, true);
+  t.mock.method(Date, 'now', () => now);
+  for (const date of [
+    '2026-02-29T22:00Z', '2026-02-30T22:00Z', '2026-04-31T22:00Z',
+    '2026-12-14T24:00Z', '2026-12-14T22:60Z', '2026-12-14T22:00:60Z',
+    '2026-12-14T22:00+24:00', '2026-12-14T22:00',
+  ]) {
+    const fetch = t.mock.method(globalThis, 'fetch', async (url: URL) => {
+      return weatherResponse(url) ?? Response.json({ events: url.pathname.includes('/nba/') ? [game('bad', date)] : [] });
+    });
+    const result = await readFeeds({ city: 'Example City', nba: 'BOS', nfl: 'NE' }, 'UTC', now);
+    assert.equal(result.nba, null, date);
+    assert.deepEqual(result.nfl, { at: now, games: [] });
+    assert.equal(result.weather?.conditions, 'Overcast');
+    fetch.mock.restore();
+  }
+});
+
+test('valid leap dates, explicit offsets and fractional seconds retain their exact instant', async t => {
+  enable(t, true);
+  const instant = Date.parse('2028-03-01T12:00Z');
+  const date = '2028-02-29T23:30:12.345+01:00';
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ events: [game('leap', date)] }));
+  const result = await readFeeds({ city: '', nba: 'BOS', nfl: '' }, 'UTC', instant);
+  assert.equal(result.nba?.games[0]?.start, Date.parse(date));
+});
+
+test('independent league budgets preserve healthy feeds and bound the full serialized result', async t => {
+  enable(t, true);
+  t.mock.method(Date, 'now', () => now);
+  const events = (league: 'nba' | 'nfl', count: number) => Array.from({ length: count }, (_, index) =>
+    game(String(index), '2026-12-14T22:00Z', league === 'nba' ? 'BOS' : 'NE', league === 'nba' ? 'NY' : 'NYJ', 'post', 'STATUS_FINAL'));
+  // Nineteen selected final games fit each budget; twenty exceed it. No
+  // truncation may turn the oversized league into a partial successful feed.
+  for (const [nbaCount, nflCount] of [[19, 19], [20, 19], [19, 20], [20, 20]]) {
+    const fetch = t.mock.method(globalThis, 'fetch', async (url: URL) => {
+      const league = url.pathname.includes('/nba/') ? 'nba' : 'nfl';
+      return weatherResponse(url) ?? Response.json({ events: events(league, league === 'nba' ? nbaCount : nflCount) });
+    });
+    const result = await readFeeds({ city: 'Example City', nba: 'BOS', nfl: 'NE' }, 'UTC', now);
+    for (const [league, count] of [['nba', nbaCount], ['nfl', nflCount]] as const) {
+      if (count === 20) assert.equal(result[league], null);
+      else {
+        assert.equal(result[league]?.games.length, count);
+        assert.ok(Buffer.byteLength(JSON.stringify(result[league])) <= 1900);
+      }
+    }
+    assert.equal(result.weather?.conditions, 'Overcast');
+    assert.ok(Buffer.byteLength(JSON.stringify(result.weather)) <= 256);
+    assert.ok(Buffer.byteLength(JSON.stringify(result)) <= 4096);
+    fetch.mock.restore();
   }
 });

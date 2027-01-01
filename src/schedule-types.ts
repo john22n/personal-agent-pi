@@ -3,6 +3,10 @@ export const teams = {
   nfl: new Set('ARI ATL BAL BUF CAR CHI CIN CLE DAL DEN DET GB HOU IND JAX KC LAC LAR LV MIA MIN NE NO NYG NYJ PHI PIT SEA SF TB TEN WSH'.split(' ')),
 };
 export type Preferences = { city: string; nba: string; nfl: string };
+export function validOptionalCity(city: string) {
+  const length = Array.from(city.trim()).length;
+  return (length === 0 || length >= 2) && !/\p{Cc}/u.test(city);
+}
 export type Rule = {
   id: string; revision: number; title: string; kind: 'reminder' | 'brief';
   date: string; time: string; zone: string; daily: boolean; preferences?: Preferences;
@@ -12,10 +16,11 @@ export type Game = {
   home: string; away: string; start: number;
   homeScore?: number; awayScore?: number; status: 'final' | 'scheduled' | 'in-progress' | 'delayed';
 };
+export type LeagueSnapshot = { at: number; games: Game[] };
 export type Feeds = {
   weather?: { at: number; degrees: number; high: number; low: number; conditions: string } | null;
-  nba?: { at: number; games: Game[] } | null;
-  nfl?: { at: number; games: Game[] } | null;
+  nba?: LeagueSnapshot | null;
+  nfl?: LeagueSnapshot | null;
 };
 export type Brief = {
   at: number; tasks: { id: string; title: string; due: string }[];

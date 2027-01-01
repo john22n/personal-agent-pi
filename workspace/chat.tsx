@@ -10,7 +10,7 @@ import './chat.css';
 type Snapshot = { enabled: boolean; runs: ChatRun[]; paused?: string };
 type Input = { requestId: string; text: string; skills: string[] };
 type Pending = { kind: 'restored'; requestId: string; skills: string[] } | { kind: 'message'; input: Input };
-type Decision = { decisionId: string; allow: boolean; schedule?: Rule };
+type Decision = { decisionId: string; allow: boolean; schedule?: Rule; next?: number };
 const pendingKey = 'pi.pendingRequest';
 const label = { accepted: 'Accepted', queued: 'Queued', running: 'Running', waiting: 'Review needed', completed: 'Completed', failed: 'Failed' };
 const active = (run: ChatRun) => run.status !== 'completed' && run.status !== 'failed';
@@ -95,7 +95,8 @@ function useChatDelivery({ visible, refreshId, denied }: Omit<ChatProps, 'activi
           else { clearPending(); setSelection(command.skills); }
           setDraft(command.text);
         }
-        setNotice(response.status === 409 ? 'This request changed. Check the latest activity.'
+        setNotice(response.status === 400 && 'schedule' in command ? 'Schedule not confirmed. Check the time zone and preview before trying again.'
+          : response.status === 409 ? 'This request changed. Check the latest activity.'
           : 'Could not accept this request. Check the message and try again.');
       } else if (!response.ok) throw Error();
     } catch {
@@ -193,18 +194,21 @@ function useSkillPicker(props: ChatProps, enabled: boolean, locked: boolean,
   return { composer, menu, canPick, openSearch: () => setSearch(''), unavailable: enabled && catalog === null };
 }
 
-function ScheduleProposal({ initial, blocked, submit }: {
-  initial: Rule; blocked: boolean; submit: (command: Decision) => Promise<void>;
+function ScheduleProposal({ initial, initialNext, blocked, submit }: {
+  initial: Rule; initialNext: number; blocked: boolean; submit: (command: Decision) => Promise<void>;
 }) {
   const [editing,setEditing] = useState(false);
   const [rule,setRule] = useState(initial);
   const next = resolveTime(rule.date,rule.time,rule.zone);
+  const mismatch = !Number.isFinite(next) || (rule.date === initial.date && rule.time === initial.time &&
+    rule.zone === initial.zone && next !== initialNext);
   return <div className="decision">
     <strong>{rule.kind==='brief'?'Schedule daily brief':'Schedule reminder'}?</strong><p>{rule.title}</p>
-    <Preview rule={rule} next={next}/>
+    {mismatch ? <p role="alert">This device cannot verify the proposed time. Edit the time zone before confirming.</p>
+      : <Preview rule={rule} next={next}/>}
     {rule.preferences && <small>{Object.values(rule.preferences).filter(Boolean).join(' · ')}</small>}
     {next<=Date.now() && <p role="alert">This time has passed. Edit before confirming.</p>}
-    <div><button className="primary" disabled={blocked || next<=Date.now()} onClick={()=>submit({decisionId:rule.id,allow:true,schedule:rule})}>Confirm schedule</button>
+    <div><button className="primary" disabled={blocked || mismatch || next<=Date.now()} onClick={()=>submit({decisionId:rule.id,allow:true,schedule:rule,next})}>Confirm schedule</button>
       <button disabled={blocked} onClick={()=>setEditing(true)}>Edit</button>
       <button disabled={blocked} onClick={()=>submit({decisionId:rule.id,allow:false})}>Decline</button></div>
     <small>Pi shares the result with OpenAI to finish the reply. Delivery stays in the app.</small>
@@ -260,7 +264,7 @@ export function Chat(props: ChatProps) {
             {run.answer && <p>{run.answer}</p>}
             {run.steps.includes('Schedule saved') && <><a href="#today">View Today <ChevronRight/></a><a href="#schedules">Manage schedules <ChevronRight/></a></>}
             {run.status === 'failed' ? <><p role="alert">{run.error || 'Chat stopped before completing.'}</p><a href="#workspace">Open Workspace <ChevronRight/></a></>
-            : run.decision?.schedule ? <ScheduleProposal key={run.decision.id} initial={run.decision.schedule} blocked={blocked} submit={submit}/>
+            : run.decision?.schedule ? <ScheduleProposal key={run.decision.id} initial={run.decision.schedule} initialNext={run.decision.next} blocked={blocked} submit={submit}/>
             : run.decision ? <div className="decision">
               <strong>Add this task to Workspace?</strong><p>{run.decision.title}</p>
               <div><button className="primary" disabled={blocked} onClick={() => submit({ decisionId: run.decision!.id, allow: true })}><Check/>Add task</button>

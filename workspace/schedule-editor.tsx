@@ -2,7 +2,7 @@ import { useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { Temporal } from '@js-temporal/polyfill';
 import { resolveTime } from '../src/schedule-time.ts';
-import { teams, type Rule, type Schedule } from '../src/schedule-types.ts';
+import { teams, validOptionalCity, type Rule, type Schedule } from '../src/schedule-types.ts';
 
 const zones = ['UTC', ...Intl.supportedValuesOf('timeZone')];
 const blank = { city: '', nba: '', nfl: '' };
@@ -58,17 +58,20 @@ export function ScheduleEditor(props: Props) {
   async function save() {
     if (pending || conflict) return;
     if (!cancel && !(next > Date.now())) return setError('Choose a future date and time.');
-    if ('review' in props) return props.review(draft);
+    if (!cancel && !validOptionalCity(prefs.city)) return setError('Enter at least two characters for the city or leave it blank.');
+    const record = !cancel && draft.preferences ? { ...draft, preferences: { ...prefs, city: prefs.city.trim() } } : draft;
+    if ('review' in props) return props.review(record);
     setPending(true);
     try {
       const response = await fetch('/api/schedules', { method:'POST', redirect:'manual', signal:AbortSignal.timeout(15000),
-        headers:{'content-type':'application/json'}, body:JSON.stringify({commandId, record:draft, ...(cancel && {cancel:true})}) });
+        headers:{'content-type':'application/json'}, body:JSON.stringify({commandId, record, ...(cancel ? {cancel:true} : {next})}) });
       if (props.denied(response)) return;
       if (response.status === 409) {
         setConflict(true);
         return setError('This schedule changed. Close and refresh before editing again.');
       }
-      if (response.status === 400 || response.status === 429) return setError('Check the schedule fields and active schedule limit.');
+      if (response.status === 400) return setError('Schedule not saved. Check the fields, time zone and preview.');
+      if (response.status === 429) return setError('You have reached the active schedule limit.');
       if (!response.ok) throw Error();
       const saved = await response.json();
       if (saved.id !== draft.id) throw Error();
@@ -103,7 +106,7 @@ export function ScheduleEditor(props: Props) {
               </select></label>}
               {brief && <details><summary>Weather & favorite teams</summary>
                 <small>Optional. When feeds are enabled, Pi sends your city to the weather service. Leave fields blank to skip a source.</small>
-                <label>Weather city<input minLength={2} maxLength={80} value={prefs.city}
+                <label>Weather city<input maxLength={80} value={prefs.city}
                   onChange={e=>change({preferences:{...prefs,city:e.target.value}})}/></label>
                 {(['nba','nfl'] as const).map(key=><label key={key}>Favorite {key.toUpperCase()} team
                   <select value={prefs[key]} onChange={e=>change({preferences:{...prefs,[key]:e.target.value}})}>
@@ -111,10 +114,13 @@ export function ScheduleEditor(props: Props) {
                     {[...teams[key]].map(team=><option key={team}>{team}</option>)}
                   </select></label>)}
               </details>}
-              <div aria-live="polite">{next > Date.now() ? <Preview rule={draft} next={next}/> : <p>Choose a valid future time.</p>}</div>
+              {(!error || validOptionalCity(prefs.city)) && <div aria-live="polite">
+                {next > Date.now() ? <Preview rule={draft} next={next}/> : <p>Choose a valid future time.</p>}
+              </div>}
             </>}
-            {error && <p role="alert">{error}</p>}
-            <footer><Dialog.Close type="button">{cancel?'Keep schedule':'Close'}</Dialog.Close>
+            <footer>
+              {error && <p role="alert">{error}</p>}
+              <Dialog.Close type="button">{cancel?'Keep schedule':'Close'}</Dialog.Close>
               <button className="primary" disabled={conflict || !cancel && (!draft.title.trim() || !(next > Date.now()))}>
                 {pending?'Saving…':cancel?'Confirm cancellation':review?'Review in Chat':draft.revision?'Save changes':'Confirm schedule'}
               </button></footer>

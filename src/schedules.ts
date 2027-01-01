@@ -15,7 +15,7 @@ import { workspace } from './workspace.ts';
 
 const uuid = str({ pattern: uuidV4.source });
 const validCommand = compile(obj({
-  commandId: uuid, cancel: opt(bool()),
+  commandId: uuid, cancel: opt(bool()), next: opt(int()),
   record: obj({
     ...ruleFields, id: uuid, revision: int({ minimum: 0, exclusiveMaximum: Number.MAX_SAFE_INTEGER }),
   }),
@@ -73,7 +73,11 @@ function occurrence(rule: Schedule, first: number, now: number) {
   return { due: missed ? at(date) : first, missed, next: at(date.add({ days: 1 })) };
 }
 
-function deliveryTask(readChat?: ReadChat) {
+function retryIndex(deliveries: Delivery[], id: string) {
+  return deliveries.findIndex(d => d.scheduleId === id && d.status === 'retry');
+}
+
+function deliveryTask(readChat?: ReadChat, resumedAt?: () => number) {
   return defineTask<{ id: string; revision: number }, { phase: 'deliver' }, null>({
     name: 'owner.schedule', version: 1, initial: () => ({ phase: 'deliver' }),
     phases: {
@@ -112,8 +116,7 @@ function deliveryTask(readChat?: ReadChat) {
             brief = {
               at: now, approval: pending ? { id: pending.id, title: pending.title } : null,
               ...(preferences && { preferences }),
-              // Leave room for the full checkpoint even with 32 retained briefs.
-              feeds: Buffer.byteLength(JSON.stringify(feeds)) <= 4096 ? feeds : {},
+              feeds,
               tasks: tasks.filter(t => t.status === 'open' && t.due && t.due <= today)
                 .slice(0, 10).map(({ id, title, due }) => ({ id, title, due })),
             };
@@ -129,7 +132,7 @@ function deliveryTask(readChat?: ReadChat) {
           const at = api.now();
           const delivery: Delivery = {
             id: `${rule.id}:${rule.revision}:${due}`, scheduleId: rule.id, title: rule.title, kind: rule.kind, zone: rule.zone,
-            due, attempts, status: 'failed', late: at - due >= 60000 || missed > 0, missed,
+            due, attempts, status: 'failed', late: (resumedAt?.() ?? 0) > due || at - due >= 60000 || missed > 0, missed,
           };
           if (brief || rule.kind === 'reminder') {
             delivery.status = 'delivered';
@@ -139,7 +142,7 @@ function deliveryTask(readChat?: ReadChat) {
             delivery.status = 'retry';
             delivery.retryAt = at + attempts * 60000;
           }
-          const retry = doc.deliveries.findIndex(d => d.scheduleId === rule.id && d.status === 'retry');
+          const retry = retryIndex(doc.deliveries, rule.id);
           if (retry !== -1) doc.deliveries[retry] = delivery;
           else doc.deliveries.push(delivery);
           if (doc.deliveries.length > 32) {
@@ -165,13 +168,20 @@ function deliveryTask(readChat?: ReadChat) {
 }
 
 export function scheduleExtension(readChat: ReadChat) {
-  return defineExtension({ name: 'owner.schedules.v1', tasks: [deliveryTask(readChat)] });
+  let resumedAt: number;
+  return {
+    extension: defineExtension({ name: 'owner.schedules.v1', tasks: [deliveryTask(readChat, () => resumedAt)] }),
+    resume(harness: Harness) {
+      resumedAt = Date.now();
+      harness.resume();
+    },
+  };
 }
 
 export async function saveSchedule(harness: Harness, input: unknown): Promise<Schedule | Response> {
   if (!validCommand(input)) throw new HttpError(400);
   const { record, commandId, cancel = false } = input;
-  if (!validScheduleRule(record)) throw new HttpError(400);
+  if (!validScheduleRule(record, cancel)) throw new HttpError(400);
   const next = resolveTime(record.date, record.time, record.zone);
   const digest = createHash('sha256').update(JSON.stringify({ record, cancel }, [
     'record', 'cancel', ...Object.keys(record).sort(), 'city', 'nba', 'nfl',
@@ -179,6 +189,8 @@ export async function saveSchedule(harness: Harness, input: unknown): Promise<Sc
   return harness.commit(async tx => {
     const recent = await tx.doc(receipts);
     const prior = findReceipt(recent, commandId, digest);
+    // On replay the persisted instant is authoritative, even after a timezone database update.
+    if (!cancel && input.next !== (prior ? prior.saved.next : next)) throw new HttpError(400);
     if (prior) return { ...prior.saved, ...(prior.saved.preferences && { preferences: { ...prior.saved.preferences } }) };
     const doc = await tx.doc(schedules);
     const index = doc.records.findIndex(r => r.id === record.id);
@@ -197,7 +209,7 @@ export async function saveSchedule(harness: Harness, input: unknown): Promise<Sc
     const saved = { ...record, next: cancel ? null : next, revision: record.revision + 1, cancelled: cancel };
     const { id, revision } = saved;
     if (doc.tasks[id]) {
-      const retry = doc.deliveries.findIndex(d => d.scheduleId === id && d.status === 'retry');
+      const retry = retryIndex(doc.deliveries, id);
       const until = doc.deliveries[retry]?.retryAt ?? current.next;
       if (retry !== -1) doc.deliveries.splice(retry, 1);
       await tx.signal(doc.tasks[id].taskId, replaced, String(until), true);

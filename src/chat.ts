@@ -8,6 +8,7 @@ import {
 } from './chat-approval.ts';
 import { chatErrors, chatModel, completeReceipt, inputTokens, maxTurns } from './chat-provider.ts';
 import { messageLimit } from './chat-limits.ts';
+import { resolveTime } from './schedule-time.ts';
 import { HttpError, uuidV4 } from './http.ts';
 import { liveSkills, resolvePins, type SkillCatalog } from './chat-skills.ts';
 import { isSkillPin, type SkillPin } from './runtime-skills.ts';
@@ -181,12 +182,15 @@ export async function openChat(harness: Harness, storage: Storage, enabled: bool
       if (!input || typeof input !== 'object' || Array.isArray(input)) throw new HttpError(400);
       const { requestId, text, decisionId, allow, skills: selected } = input as Record<string, unknown>;
       if (typeof decisionId === 'string' && typeof allow === 'boolean') {
-        if (Object.keys(input).some(key => !['decisionId', 'allow', 'schedule'].includes(key))) throw new HttpError(400);
+        if (Object.keys(input).some(key => !['decisionId', 'allow', 'schedule', 'next'].includes(key))) throw new HttpError(400);
         const pending = await pendingDecision(storage, view?.docs[LiveDoc.definition.kind] as LiveState | undefined);
         if (!pending || pending.preview.id !== decisionId) throw new HttpError(409);
         const schedule = 'schedule' in input && allow && pending.preview.schedule && approvedRule(input.schedule, decisionId);
-        if ('schedule' in input && !schedule) throw new HttpError(400);
-        const result = await harness.signal(pending.taskId, decision, pending.key, schedule ? { allow, schedule } : { allow }, context);
+        const next = schedule ? resolveTime(schedule.date, schedule.time, schedule.zone) : undefined;
+        if (allow && pending.preview.schedule) {
+          if (!schedule || !('next' in input) || input.next !== next) throw new HttpError(400);
+        } else if ('schedule' in input || 'next' in input) throw new HttpError(400);
+        const result = await harness.signal(pending.taskId, decision, pending.key, schedule ? { allow, schedule, next } : { allow }, context);
         if (result !== 'delivered') throw new HttpError(409);
         return { decisionId };
       }

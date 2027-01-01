@@ -11,6 +11,7 @@ import { connect } from '../src/remote.ts';
 import { startRunner } from '../src/runner.ts';
 import { readSchedules, saveSchedule, scheduleExtension } from '../src/schedules.ts';
 import type { Rule } from '../src/schedule-types.ts';
+import { resolveTime } from '../src/schedule-time.ts';
 import { saveWorkspace } from '../src/workspace.ts';
 import { startStorage } from './backend.ts';
 
@@ -20,7 +21,7 @@ function command(overrides: Partial<Rule> = {}) {
     id: crypto.randomUUID(), revision: 0, title: 'Check notes', kind: 'reminder',
     date: '2027-03-13', time: '09:00', zone: 'America/New_York', daily: false, ...overrides,
   };
-  return { commandId: crypto.randomUUID(), record };
+  return { commandId: crypto.randomUUID(), record, next: resolveTime(record.date, record.time, record.zone) };
 }
 
 async function setup(t: TestContext, readChat: Parameters<typeof scheduleExtension>[0] = async () => ({ runs: [] })) {
@@ -30,16 +31,18 @@ async function setup(t: TestContext, readChat: Parameters<typeof scheduleExtensi
   let clock = due - 60000;
   t.mock.method(Date, 'now', () => clock);
   t.after(async () => { await harness.close(context); await db.close(); });
-  async function open(now: number) {
+  async function open(now: number, resumeAt = now) {
     await harness?.close(context);
     clock = now;
     const registry = createRegistry();
-    registry.install(scheduleExtension(readChat));
+    const scheduler = scheduleExtension(readChat);
+    registry.install(scheduler.extension);
     harness = await Harness.open(await connect(db.url, token, {}), {
       models: createModels(), registry,
     }, context);
     await harness.root(context);
-    harness.resume();
+    clock = resumeAt;
+    scheduler.resume(harness);
     return harness;
   }
   return { harness: await open(due - 60000), open };
@@ -52,10 +55,11 @@ test('overlapping saves and restart retries return one receipt; distinct reminde
   assert.deepEqual(await Promise.all([saveSchedule(harness, input), saveSchedule(harness, input)]), [saved, saved]);
   await saveSchedule(harness, command());
   await t.waitFor(() => assert.equal(harness.wake().at, due));
-  const reopened = await open(due + 3600000);
+  const reopened = await open(due - 1000, due + 59000);
   await t.waitFor(async () => assert.equal((await readSchedules(reopened)).deliveries.length, 2));
   const recovered = await open(due + 7200000);
   assert.deepEqual(await saveSchedule(recovered, input), saved);
+  await assert.rejects(saveSchedule(recovered, { ...input, next: due + 3600000 }), { status: 400 });
   const { records, deliveries } = await readSchedules(recovered);
   assert.equal(deliveries.length, 2);
   assert.equal(new Set(deliveries.map(d => d.id)).size, 2);
@@ -84,7 +88,9 @@ test('edit supersedes a deadline, rejects stale revisions, and cancellation remo
 test('invalid rules, changed retries and quota overflow leave owner records intact', async t => {
   const { harness } = await setup(t);
   const preferences = { city: '', nba: '', nfl: '' };
-  for (const invalid of [null, command({ zone: 'Mars' }), command({ date: '2027-02-29' }), command({ time: '08:00' }),
+  for (const invalid of [null, { ...command(), next: due + 3600000 }, { ...command(), next: undefined },
+    command({ kind: 'brief', daily: true, preferences: { ...preferences, city: ' A' } }),
+    command({ zone: 'Mars' }), command({ date: '2027-02-29' }), command({ time: '08:00' }),
     command({ kind: 'brief' }), command({ preferences }), command({ title: ' ' }),
     command({ kind: 'brief', daily: true, preferences: { ...preferences, city: 'x'.repeat(81) } })]) {
     await assert.rejects(saveSchedule(harness, invalid), { status: 400 });

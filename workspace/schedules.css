@@ -7,6 +7,7 @@
 .schedule-editor details label:has(select) { display:inline-block; width:49%; }
 .schedule-editor details label:last-child { margin-left:2%; }
 .schedule-editor footer { flex-wrap:wrap; position:sticky; bottom:0; background:var(--panel); padding-block:4px; }
+.schedule-editor footer [role=alert] { flex-basis:100%; margin:0; }
 .delivery small a { display:inline; text-decoration:underline; }
 .time-preview { margin:0; background:var(--wash); padding:12px; border-radius:12px; }
 .time-preview small { margin-top:4px; }

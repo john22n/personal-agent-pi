@@ -8,30 +8,35 @@ import './schedules.css';
 
 type Props = { denied: (response: Response) => boolean; refreshId: number; today: string; manager: boolean };
 
+const gameStatus = { scheduled: 'Scheduled', delayed: 'Delayed / postponed', final: 'Final', 'in-progress': 'In progress at delivery' };
+
 function Sources({ brief, zone }: { brief: Brief; zone: string }) {
   const { feeds, preferences } = brief;
   const weather = feeds.weather;
+  const city = preferences?.city.trim();
   const fahrenheit = (c: number) => `${Math.round(c * 1.8 + 32)}°`;
   return <>
     {weather ? <div className="weather"><CloudSun/><b>{fahrenheit(weather.degrees)}F</b>
-      <span>{preferences?.city} · {weather.conditions}<small>High {fahrenheit(weather.high)} · Low {fahrenheit(weather.low)}</small></span>
-    </div> : preferences?.city && <p>Weather unavailable for {preferences.city}.</p>}
+      <span>{city} · {weather.conditions}<small>High {fahrenheit(weather.high)} · Low {fahrenheit(weather.low)}</small></span>
+    </div> : city && <p>Weather unavailable for {city}.</p>}
     <div className="games">{(['nba','nfl'] as const).map(key => {
       const feed = feeds[key];
-      const team = preferences?.[key];
+      const team = preferences?.[key].trim();
       if (!team) return null;
-      const recent = feed?.games.filter(game => game.status !== 'scheduled');
-      const next = feed?.games.filter(game => game.status === 'scheduled');
+      // The runner already selected yesterday's games and upcoming starts in the schedule zone.
+      const recent = feed?.games.filter(game => game.start < brief.at);
+      const next = feed?.games.filter(game => game.start >= brief.at);
       return <div key={key}>
         <b>{key.toUpperCase()} · {team}</b>
         {!feed ? <p>Scores unavailable.</p> : <>
-          {!recent?.length && <small>{next?.length ? 'No recent result.' : 'No games returned for yesterday through the next 14 days.'}</small>}
+          {!recent?.length && <small>No games returned for yesterday.</small>}
           {recent?.map(game => <div key={`${game.start}:${game.home}`}>
-            <small>{game.status === 'in-progress' ? 'In progress at delivery' : game.status === 'final' ? 'Final' : 'Delayed'} · {formatScheduleTime(game.start,zone)}</small>
+            <small>{gameStatus[game.status]} · {formatScheduleTime(game.start,zone)}</small>
             <div className="between">{game.away}<b>{game.awayScore}</b></div>
             <div className="between">{game.home}<b>{game.homeScore}</b></div>
           </div>)}
-          {next?.map(game=><details key={`${game.start}:${game.home}`}><summary>Next game</summary>{game.away} at {game.home}<small>{formatScheduleTime(game.start,zone)}</small></details>)}
+          {!next?.length && <small>No upcoming games returned within 14 days.</small>}
+          {next?.map(game=><details key={`${game.start}:${game.home}`}><summary>Next game · {gameStatus[game.status]}</summary>{game.away} at {game.home}<small>{formatScheduleTime(game.start,zone)}</small></details>)}
         </>}
       </div>;
     })}</div>

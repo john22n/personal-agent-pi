@@ -34,7 +34,8 @@ async function openSession(url: string, token: string, owner: RunnerOwnership, c
     }
   }
   let chat: Awaited<ReturnType<typeof openChat>>;
-  registry.install(scheduleExtension(() => chat.read()));
+  const scheduler = scheduleExtension(() => chat.read());
+  registry.install(scheduler.extension);
   const storage = await connect(url, token, owner);
   const models = createModels();
   const faux = fauxProvider();
@@ -69,7 +70,7 @@ async function openSession(url: string, token: string, owner: RunnerOwnership, c
       throw new Error('Synthetic conversation must be tool-free');
     }
     chat = await openChat(harness, storage, !!chatConfig, extension, skills);
-    if (!chat.paused) harness.resume();
+    if (!chat.paused) scheduler.resume(harness);
     return { harness, root, storage, chat };
   } catch (error) {
     await harness.close(context);
