@@ -3,6 +3,7 @@ import { createModels } from '@earendil-works/pi-ai/models';
 import { fauxAssistantMessage, fauxProvider } from '@earendil-works/pi-ai/providers/faux';
 import { AgentDoc, createRegistry, Harness, ROOT_CONVERSATION_ID } from '@earendil-works/pi-durable';
 import { readFile } from 'node:fs/promises';
+import { get, type IncomingMessage } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { body, HttpError, serve } from './http.ts';
@@ -85,6 +86,7 @@ export async function startRunner(
   port?: number,
   host?: string,
   chatConfig?: ChatConfig,
+  scoresSocket?: string,
 ) {
   const verify = createRunnerVerifier(settings, storageToken);
   let skills: SkillCatalog | undefined;
@@ -133,6 +135,18 @@ export async function startRunner(
           if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new HttpError(404);
           throw error;
         }
+      }
+      if (settings.mode === 'browser' && req.method === 'GET' && req.url === '/scores') {
+        if (!scoresSocket) return { disabled: true };
+        const response = await new Promise<IncomingMessage>((resolve, reject) => {
+          get({ socketPath: scoresSocket, path: '/scores', agent: false, signal: AbortSignal.timeout(5500) }, resolve)
+            .on('error', reject);
+        });
+        if (response.statusCode !== 200) {
+          response.destroy();
+          throw new HttpError(503);
+        }
+        return body(response, 512 * 1024).catch(() => { throw new HttpError(503); });
       }
       const session = active;
       if (!session) throw new HttpError(503);
@@ -216,6 +230,7 @@ if (import.meta.main) {
     Number(process.env.PORT ?? 3000),
     process.env.HOST,
     process.env.CHAT_ENABLED === '1' && process.env.OPENAI_API_KEY ? { apiKey: process.env.OPENAI_API_KEY } : undefined,
+    process.env.SCORES_SOCKET,
   );
   console.log(runner.url);
 }

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { Agent, request, type OutgoingHttpHeaders } from 'node:http';
+import { Agent, createServer, request, type OutgoingHttpHeaders } from 'node:http';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import test, { type TestContext } from 'node:test';
 import { createRegistry, type Extension, type Registry } from '@earendil-works/pi-durable';
 import { exportJWK, generateKeyPair, SignJWT, type JWTPayload } from 'jose';
@@ -30,7 +32,7 @@ function sign(overrides: JWTPayload = {}, key = keys.privateKey) {
   }).setProtectedHeader({ alg: 'RS256', kid: jwk.kid }).sign(key);
 }
 
-async function setup(t: TestContext, chatFetch?: typeof fetch, beforeOpen?: (t: TestContext) => void) {
+async function setup(t: TestContext, chatFetch?: typeof fetch, beforeOpen?: (t: TestContext) => void, scoresSocket?: string) {
   const db = await startStorage(':memory:', storageToken);
   let app: Awaited<ReturnType<typeof startRunner>> | undefined;
   t.after(async () => { await app?.close(); await db.close(); });
@@ -42,7 +44,7 @@ async function setup(t: TestContext, chatFetch?: typeof fetch, beforeOpen?: (t: 
   });
   beforeOpen?.(t);
   const open = () => startRunner(db.url, storageToken, authFromEnv(browser), undefined, undefined,
-    chatFetch && { apiKey: 'fixture', fetch: chatFetch });
+    chatFetch && { apiKey: 'fixture', fetch: chatFetch }, scoresSocket);
   app = await open();
   function device() {
     const agent = new Agent({ keepAlive: true, maxSockets: 1 });
@@ -531,9 +533,38 @@ test('Chat stops queued dispatches on quota failure and remembers the pause acro
   assert.equal((await save({ kind: 'task', record: task })).revision, 1);
 });
 
+test('scores reach only the private socket after owner verification, even without Chat', async t => {
+  const dir = await mkdtemp(`${tmpdir()}/scores-`);
+  const socket = `${dir}/api`;
+  let reads = 0;
+  const server = createServer((req, res) => {
+    reads++;
+    assert.equal(req.url, '/scores');
+    assert.equal(req.headers[assertion], undefined);
+    assert.equal(req.headers.cookie, undefined);
+    res.end('{"games":[]}');
+  });
+  t.after(async () => {
+    if (server.listening) await server[Symbol.asyncDispose]();
+    await rm(dir, { recursive: true });
+  });
+  server.listen(socket);
+  await once(server, 'listening');
+  const send = (await setup(t, undefined, undefined, socket))();
+  const owner = { [assertion]: await sign(), origin, cookie: 'private' };
+  assert.equal((await send('/scores', {})).status, 401);
+  assert.equal((await send('/scores', owner, '{}')).status, 404);
+  assert.equal((await send('/scores?league=other', owner)).status, 404);
+  assert.equal(reads, 0);
+  assert.deepEqual(JSON.parse((await send('/scores', owner)).text), { games: [] });
+  await server[Symbol.asyncDispose]();
+  assert.equal((await send('/scores', owner)).status, 503);
+});
+
 test('Chat requires owner access, same-origin mutations and explicit activation', async (t) => {
   const send = (await setup(t))();
   const owner = { [assertion]: await sign() };
+  assert.deepEqual(JSON.parse((await send('/scores', owner)).text), { disabled: true });
   assert.deepEqual(JSON.parse((await send('/skills', owner)).text), []);
   assert.equal((await send('/chat', {})).status, 401);
   assert.equal((await send('/chat', owner, '{}')).status, 403);
