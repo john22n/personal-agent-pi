@@ -3,12 +3,14 @@ import { createModels } from '@earendil-works/pi-ai/models';
 import { fauxAssistantMessage, fauxProvider } from '@earendil-works/pi-ai/providers/faux';
 import { AgentDoc, createRegistry, Harness, ROOT_CONVERSATION_ID } from '@earendil-works/pi-durable';
 import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { body, HttpError, serve } from './http.ts';
 import { authFromEnv, createRunnerVerifier, type RunnerAuthSettings } from './access.ts';
 import { connect, type RunnerOwnership } from './remote.ts';
 import { saveWorkspace, workspace } from './workspace.ts';
 import { memory, saveMemory } from './memory.ts';
+import { loadSkills } from './runtime-skills.ts';
 import { chatProvider, type ChatConfig } from './chat-provider.ts';
 import { openChat } from './chat.ts';
 import { taskTool, workspaceExtension } from './chat-approval.ts';
@@ -76,6 +78,8 @@ export async function startRunner(
   chatConfig?: ChatConfig,
 ) {
   const verify = createRunnerVerifier(settings, storageToken);
+  const skills = settings.mode === 'browser' && chatConfig
+    ? loadSkills(fileURLToPath(new URL('../runtime-skills', import.meta.url))) : undefined;
   const owner: RunnerOwnership = {};
   const stop = new AbortController();
   const open = () => openSession(storageUrl, storageToken, owner, settings.mode === 'browser' ? chatConfig : undefined);
@@ -120,6 +124,9 @@ export async function startRunner(
       const session = active;
       if (!session) throw new HttpError(503);
       const { root, storage } = session;
+      if (settings.mode === 'browser' && req.url === '/skills' && req.method === 'GET') {
+        return skills?.list() ?? [];
+      }
       const isWorkspace = settings.mode === 'browser' && req.url === '/workspace';
       const isChat = settings.mode === 'browser' && req.url === '/chat';
       const isMemory = settings.mode === 'browser' && req.url === '/memory';

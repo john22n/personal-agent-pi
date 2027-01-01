@@ -20,6 +20,12 @@ Each Memory change requires a UUID `commandId`. Retry an uncertain save with the
 
 Forgetting removes a preference from active retrieval. It does not erase historical storage, earlier transcripts or copies already held by a provider.
 
+## Runtime skill catalog
+
+With Chat enabled, the signed owner can read `GET /api/skills` for the names, descriptions, versions and SHA-256 digests of the work, Memory and status guides. With Chat disabled the list is empty. Scheduling stays hidden until reminders are available. Listing skills does not call a model, activate instructions or grant tool access.
+
+The runner image includes only the four named `runtime-skills/<name>/SKILL.md` files. Keep each package instruction-only. Use the existing frontmatter order, a JSON-quoted description and a quoted numeric `metadata.version` such as `"1.0.0"`. This restricted subset of the [Agent Skills format](https://agentskills.io/specification) excludes tool permissions and executable content. Keep development skills outside this tree.
+
 ## Interactive Chat
 
 `/api/chat` accepts a message and UUID, or a decision for a pending task. Retrying a message requires the original UUID and text. The browser refreshes the latest 20 Pi submissions and their Activity without triggering inference. Closing the tab does not cancel a run. Unsent drafts stay in memory only.

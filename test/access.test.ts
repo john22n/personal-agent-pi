@@ -395,12 +395,35 @@ test('Chat stops queued dispatches on quota failure and remembers the pause acro
 test('Chat requires owner access, same-origin mutations and explicit activation', async (t) => {
   const send = (await setup(t))();
   const owner = { [assertion]: await sign() };
+  assert.deepEqual(JSON.parse((await send('/skills', owner)).text), []);
   assert.equal((await send('/chat', {})).status, 401);
   assert.equal((await send('/chat', owner, '{}')).status, 403);
   assert.deepEqual(JSON.parse((await send('/chat', owner)).text), { enabled: false, runs: [] });
   assert.equal((await send('/chat', { ...owner, origin }, JSON.stringify({
     requestId: crypto.randomUUID(), text: 'Hello',
   }))).status, 503);
+});
+
+test('Only the signed owner can list available skill metadata without inference', async t => {
+  let calls = 0;
+  const device = await setup(t, async () => { calls++; return fixture('Unexpected'); });
+  const send = device();
+  const owner = { [assertion]: await sign(), origin };
+  assert.equal((await send('/skills', {})).status, 401);
+  assert.equal((await send('/skills', { [assertion]: await sign({ email: 'other@example.invalid' }) })).status, 401);
+  assert.equal((await send('/skills', owner, '{}')).status, 404);
+  assert.equal((await send('/skills/managing-work/SKILL.md', owner)).status, 404);
+  const response = await send('/skills', owner);
+  assert.equal(response.status, 200);
+  const catalog = JSON.parse(response.text);
+  assert.deepEqual(catalog.map((item: { name: string }) => item.name).sort(), ['managing-memory', 'managing-work', 'reviewing-status']);
+  for (const item of catalog) {
+    assert.deepEqual(Object.keys(item).sort(), ['description', 'digest', 'name', 'version']);
+    assert.match(item.digest, /^[a-f0-9]{64}$/);
+  }
+  await device.restart();
+  assert.deepEqual(JSON.parse((await send('/skills', owner)).text), catalog);
+  assert.equal(calls, 0);
 });
 
 test('Memory replays a lost reply across restart with current active preferences and rejects distinct stale commands', async t => {
