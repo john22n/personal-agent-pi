@@ -1,0 +1,17 @@
+.work-summary { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; }
+.work-summary > div + div { border-left: 1px solid var(--line); padding-left: 24px; }
+.work-summary dl { display: grid; grid-template-columns: 1fr 1fr; margin: 14px 0; }
+.work-summary dt { font-size: 14px; color: var(--muted); }
+.work-summary dd { margin: 0; font-size: 34px; font-weight: 600; letter-spacing: -.04em; }
+.work-summary .overdue-count { color: var(--alert); }
+.progress-list a.task { width: 100%; color: var(--text); }
+.progress-list a.task:hover { color: var(--accent); }
+.progress-list a.task:last-child { border: 0; padding-bottom: 0; }
+.progress-list .task small { text-transform: capitalize; }
+.progress-list progress { width: 25%; }
+@media (max-width: 740px) {
+  .work-summary { grid-template-columns: 1fr; gap: 16px; }
+  .work-summary > div + div { padding: 16px 0 0; border-left: 0; border-top: 1px solid var(--line); }
+  .work-summary dl { margin: 8px 0; }
+  .progress-list .task { gap: 8px; }
+}

@@ -12,6 +12,7 @@ import { Chat } from './chat.tsx';
 import { MemoryPage } from './memory.tsx';
 import { ScheduleBoard } from './schedules.tsx';
 import { Scores } from './scores.tsx';
+import { Metrics } from './metrics.tsx';
 
 type Filter = Task['status'] | 'all';
 const filters: [Filter, string][] = [['open', 'Open'], ['completed', 'Completed'], ['cancelled', 'Cancelled'], ['all', 'All']];
@@ -25,7 +26,8 @@ function parseRoute(hash: string) {
     taskList: hash === '#workspace',
     memory: hash === '#memory',
     schedules: hash === '#schedules',
-    tab: ['#more','#memory','#schedules'].includes(hash) ? 'More' : showProjects || hash === '#workspace' ? 'Workspace' : hash === '#today' ? 'Today' : 'Chat',
+    metrics: hash === '#metrics',
+    tab: ['#more','#memory','#schedules','#metrics'].includes(hash) ? 'More' : showProjects || hash === '#workspace' ? 'Workspace' : hash === '#today' ? 'Today' : 'Chat',
     activity: hash === '#activity',
   };
 }
@@ -100,7 +102,8 @@ function App() {
       {data && <Chat visible={tab === 'Chat'} activity={route.activity} refreshId={refreshId} denied={denied}/>}
       {data && route.memory && <MemoryPage refreshId={refreshId} denied={denied}/>}
       {data && route.schedules && <ScheduleBoard manager today={today} refreshId={refreshId} denied={denied}/>}
-      {data && tab !== 'Chat' && !route.memory && !route.schedules && <>
+      {data && route.metrics && <Metrics workspace={data} today={today}/>}
+      {data && tab !== 'Chat' && !route.memory && !route.schedules && !route.metrics && <>
         <div className="heading"><div>
           {project ? <a className="back" href="#projects">‹ All projects</a> : <small>{new Date(today+'T12:00').toLocaleDateString('en-US', {weekday:'long', month:'long', day:'numeric'})}</small>}
           <h1>{title}</h1>
@@ -109,6 +112,7 @@ function App() {
         {editing && <Editor initial={editing} projects={projects} close={() => setEditing(undefined)} saved={saved} denied={denied} refresh={refresh}/>}
         {tab === 'More' ? <><a href="#schedules" className="panel memory-link"><span>Schedules<small>Reminders, daily briefs and delivery history</small></span><ChevronRight/></a>
           <a href="#memory" className="panel memory-link"><span>Memory<small>Manage your saved preferences</small></span><ChevronRight/></a>
+          <a href="#metrics" className="panel memory-link"><span>Metrics<small>Task completions and project progress</small></span><ChevronRight/></a>
           <section className="panel"><h2>Appearance</h2><p>Choose how Pi looks on this device.</p>
           <div className="buttons">{([['System',Monitor], ['Light',Sun], ['Dark',Moon]] as const).map(([name,Icon]) =>
             <button key={name} aria-pressed={theme === name} onClick={() => setTheme(name)}><Icon/>{name}</button>)}</div>
