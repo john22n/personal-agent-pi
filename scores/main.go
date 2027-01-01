@@ -78,6 +78,10 @@ func (b *board) read(l *leagueCache) snapshot {
 
 func (b *board) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	if r.Method == "GET" && r.URL.RequestURI() == "/ready" {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	if r.Method != "GET" || r.URL.RequestURI() != "/scores" {
 		w.WriteHeader(404)
 		return
@@ -159,6 +163,17 @@ func main() {
 	}
 	for _, id := range strings.Split(os.Getenv("SCORES_FAVORITES"), ",") {
 		b.favorites[strings.TrimSpace(id)] = true
+	}
+	// A killed process leaves its socket behind while the runner still mounts the volume.
+	lock, err := os.Open(filepath.Dir(path))
+	if err != nil || syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+		log.Fatal("could not lock private socket directory")
+	}
+	defer lock.Close()
+	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSocket != 0 {
+		if os.Remove(path) != nil {
+			log.Fatal("could not remove stale socket")
+		}
 	}
 	listener, err := net.Listen("unix", path)
 	if err != nil {
