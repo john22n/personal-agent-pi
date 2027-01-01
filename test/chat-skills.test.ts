@@ -11,6 +11,7 @@ import { openChat } from '../src/chat.ts';
 import { chatProvider } from '../src/chat-provider.ts';
 import type { SkillCatalog } from '../src/chat-skills.ts';
 import { loadSkills } from '../src/runtime-skills.ts';
+import { readSchedules, scheduleExtension } from '../src/schedules.ts';
 import { connect } from '../src/remote.ts';
 import { workspace } from '../src/workspace.ts';
 import { startStorage } from './backend.ts';
@@ -18,7 +19,7 @@ import { fixture } from './chat-fixture.ts';
 
 const catalog = loadSkills(fileURLToPath(new URL('../runtime-skills', import.meta.url)));
 
-async function runtime(t: TestContext) {
+async function runtime(t: TestContext, call: Parameters<typeof fixture>[0] = { title: 'Pinned task' }) {
   const token = crypto.randomUUID();
   const db = await startStorage(':memory:', token);
   let harness: Harness | undefined;
@@ -29,28 +30,103 @@ async function runtime(t: TestContext) {
   return {
     requests: () => requests,
     payloads,
-    async open(skills: SkillCatalog = catalog) {
+    async open(skills: SkillCatalog = catalog, enabled = true) {
       await channel?.close();
       await harness?.close(context);
       const registry = createRegistry();
-      const extension = workspaceExtension(() => harness!, true, skills);
+      const extension = workspaceExtension(() => harness!, enabled, skills);
       registry.install(extension);
+      registry.install(scheduleExtension(() => channel!.read()));
       const models = createModels();
       models.setProvider(chatProvider({ apiKey: 'fixture', async fetch(_url, init) {
         payloads.push(String(init?.body));
-        return fixture(++requests % 2 ? { title: 'Pinned task' } : 'Finished');
+        return fixture(++requests % 2 ? call : 'Finished');
       } }, () => harness!));
       const storage = await connect(db.url, token, {});
       harness = await Harness.open(storage, { models, registry, settings: {
         extensions: [], compaction: { enabled: false }, retry: { enabled: false, maxRetries: 0 },
         stream: { maxRetries: 0 }, afterFailedRun: 'continue', followUpMode: 'one-at-a-time',
       } }, context);
-      channel = await openChat(harness, storage, true, extension, skills);
+      await harness.root(context, { agent: { extensions: [] } });
+      channel = await openChat(harness, storage, enabled, extension, skills);
       if (!channel.paused) harness.resume();
       return { harness, storage, channel };
     },
   };
 }
+
+const reminder = { title: 'Water plants', kind: 'reminder', date: '2035-06-01', time: '09:00', zone: 'UTC', daily: false };
+
+test('A schedule proposal survives restart and denial never creates a task or schedule', async t => {
+  const app = await runtime(t, { tool: 'schedules_propose', args: reminder });
+  let { channel } = await app.open();
+  await channel.submit({ requestId: crypto.randomUUID(), text: 'Remind me', skills: ['managing-schedules'] });
+  await t.waitFor(async () => assert.equal((await channel.read()).runs[0].status, 'waiting'));
+  const preview = (await channel.read()).runs[0].decision!;
+  assert.deepEqual(preview, { id: preview.id, title: reminder.title, next: Date.UTC(2035, 5, 1, 9),
+    schedule: { ...reminder, id: preview.id, revision: 0 } });
+  const restarted = await app.open();
+  channel = restarted.channel;
+  assert.deepEqual((await channel.read()).runs[0].decision, preview);
+  await channel.submit({ decisionId: preview.id, allow: false });
+  await t.waitFor(async () => assert.equal((await channel.read()).runs[0].status, 'completed'));
+  assert.deepEqual((await channel.read()).runs[0].steps,
+    ['Accepted', 'Running', 'Schedule proposed', 'Schedule denied', 'Completed']);
+  await assert.rejects(channel.submit({ decisionId: preview.id, allow: true }), { status: 409 });
+  assert.deepEqual((await readSchedules(restarted.harness)).records, []);
+  assert.deepEqual((await restarted.harness.snapshot(workspace, context))?.tasks ?? [], []);
+});
+
+test('A pending brief cannot be approved while Chat is disabled or a reviewed package is missing', async t => {
+  const app = await runtime(t, { tool: 'schedules_propose', args: { ...reminder, kind: 'brief', daily: true } });
+  let current = await app.open();
+  await current.channel.submit({ requestId: crypto.randomUUID(), text: 'Daily brief', skills: ['managing-schedules'] });
+  await t.waitFor(async () => assert.equal((await current.channel.read()).runs[0].status, 'waiting'));
+  const id = (await current.harness.snapshot(chat, context))!.conversationId!;
+  const parked = await pendingDecision(current.storage, await current.harness.snapshot(LiveDoc, id, context));
+  assert.ok(parked);
+  const approval = { decisionId: parked.preview.id, allow: true };
+  current = await app.open(catalog, false);
+  await assert.rejects(current.channel.submit(approval), { status: 503 });
+  current = await app.open({ list: () => [], resolve() { throw new Error('Missing'); } });
+  await assert.rejects(current.channel.submit(approval), { status: 409 });
+  assert.equal(await current.harness.signal(parked.taskId, decision, parked.key, { allow: true }, context), 'delivered');
+  current.harness.resume();
+  await t.waitFor(async () => assert.equal((await current.channel.read()).runs[0].status, 'failed'));
+  assert.deepEqual((await readSchedules(current.harness)).records, []);
+  assert.equal(app.requests(), 1);
+});
+
+test('Only the owner-confirmed schedule is saved, and only Status can read it', async t => {
+  const call = { tool: 'schedules_propose', args: reminder as object };
+  const app = await runtime(t, call);
+  const { channel, harness } = await app.open();
+  async function ask(skills: string[], status = 'completed') {
+    await channel.submit({ requestId: crypto.randomUUID(), text: 'Schedule check', skills });
+    await t.waitFor(async () => assert.equal((await channel.read()).runs.at(-1)?.status, status));
+    return (await channel.read()).runs.at(-1)!;
+  }
+  for (const skills of [[], ['reviewing-status']]) assert.ok((await ask(skills)).steps.includes('Tool failed'));
+  const { id: decisionId, schedule } = (await ask(['managing-schedules'], 'waiting')).decision!;
+  for (const edit of [{ id: crypto.randomUUID() }, { revision: 1 }, { zone: 'Unknown' }, { cancel: true },
+    { kind: 'brief', daily: true, preferences: { city: 'x'.repeat(81), nba: '', nfl: '' } }]) {
+    await assert.rejects(channel.submit({ decisionId, allow: true, schedule: { ...schedule, ...edit } }), { status: 400 });
+  }
+  await assert.rejects(channel.submit({ decisionId, allow: false, schedule }), { status: 400 });
+  assert.deepEqual((await readSchedules(harness)).records, []);
+  const edited = { ...schedule!, title: 'Water ferns', time: '10:30' };
+  await channel.submit({ decisionId, allow: true, schedule: edited });
+  await t.waitFor(async () => assert.equal((await channel.read()).runs.at(-1)?.status, 'completed'));
+  assert.ok((await channel.read()).runs.at(-1)?.steps.includes('Schedule saved'));
+  assert.deepEqual((await readSchedules(harness)).records, [
+    { ...edited, revision: 1, cancelled: false, next: Date.UTC(2035, 5, 1, 10, 30) },
+  ]);
+  call.tool = 'schedules_status';
+  call.args = {};
+  for (const skills of [[], ['managing-schedules']]) assert.ok((await ask(skills)).steps.includes('Tool failed'));
+  assert.ok((await ask(['reviewing-status'])).steps.includes('Status checked'));
+  assert.match(JSON.parse(app.payloads.at(-1)!).input.at(-1).output, /Water ferns/);
+});
 
 test('History projects only safe pin fields for settled and queued inputs without consulting the catalog', async t => {
   const app = await runtime(t);

@@ -3,7 +3,9 @@ import {
   AgentDoc, InboxDoc, LiveDoc, type ConversationView, type EntryRecord, type Harness, type InboxState,
   type LiveState, type Storage,
 } from '@earendil-works/pi-durable';
-import { chat, decision, pendingDecision, taskTool, type workspaceExtension } from './chat-approval.ts';
+import {
+  approvedRule, chat, decision, pendingDecision, scheduleTool, statusTool, taskTool, type Preview, type workspaceExtension,
+} from './chat-approval.ts';
 import { chatErrors, chatModel, completeReceipt, inputTokens, maxTurns } from './chat-provider.ts';
 import { messageLimit } from './chat-limits.ts';
 import { HttpError, uuidV4 } from './http.ts';
@@ -17,9 +19,10 @@ export type ChatRun = {
   status: 'accepted' | 'queued' | 'running' | 'completed' | 'failed' | 'waiting';
   answer?: string;
   error?: string;
-  decision?: { id: string; title: string };
+  decision?: Preview;
   steps: ('Accepted' | 'Queued' | 'Running' | 'Task proposed' | 'Waiting for approval' | 'Task denied' |
-    'Task created' | 'Tool failed' | 'Completed' | 'Failed')[];
+    'Task created' | 'Schedule proposed' | 'Schedule denied' | 'Schedule saved' | 'Status checked' |
+    'Tool failed' | 'Completed' | 'Failed')[];
   usage?: { input: number; output: number; cost: number | null; partial: boolean };
   createdAt: number;
 };
@@ -42,10 +45,15 @@ function displayPins(value: unknown) {
 function activity(run: ChatRun, entry: EntryRecord) {
   for (const message of entry.model ?? []) {
     if (message.role === 'toolResult') {
-      run.steps.push(message.details === 'denied' ? 'Task denied' : message.isError ? 'Tool failed' : 'Task created');
+      const schedule = message.toolName === scheduleTool;
+      if (message.details === 'denied') run.steps.push(schedule ? 'Schedule denied' : 'Task denied');
+      else if (message.isError) run.steps.push('Tool failed');
+      else if (message.toolName === statusTool) run.steps.push('Status checked');
+      else run.steps.push(schedule ? 'Schedule saved' : 'Task created');
     }
     if (message.role !== 'assistant') continue;
     if (message.content.some(c => c.type === 'toolCall' && c.name === taskTool)) run.steps.push('Task proposed');
+    if (message.content.some(c => c.type === 'toolCall' && c.name === scheduleTool)) run.steps.push('Schedule proposed');
     const { output, cost } = message.usage;
     const usage = run.usage ??= { input: 0, output: 0, cost: 0, partial: false };
     usage.partial ||= !completeReceipt(message.usage);
@@ -136,8 +144,12 @@ export async function openChat(harness: Harness, storage: Storage, enabled: bool
       throw new Error('Unexpected Chat extension selection');
     }
     const agent = await conversation.agent(context);
+    const reviewed = [taskTool, scheduleTool, statusTool];
     if (agent.extensions.length !== 1 || agent.extensions[0] !== extension ||
-        agent.tools.length !== 1 || agent.tools[0] !== extension.tools?.[0]) throw new Error('Invalid Chat agent');
+        agent.tools.length !== reviewed.length || agent.tools.some((tool, i) =>
+          tool.name !== reviewed[i] || tool !== extension.tools?.[i])) {
+      throw new Error('Invalid Chat agent');
+    }
   }
   // One bounded watch per Harness, not one remote transcript read per browser poll.
   const watch = await conversation?.watch(context, { min: 160, max: 160 });
@@ -169,10 +181,12 @@ export async function openChat(harness: Harness, storage: Storage, enabled: bool
       if (!input || typeof input !== 'object' || Array.isArray(input)) throw new HttpError(400);
       const { requestId, text, decisionId, allow, skills: selected } = input as Record<string, unknown>;
       if (typeof decisionId === 'string' && typeof allow === 'boolean') {
-        if (Object.keys(input).length !== 2) throw new HttpError(400);
+        if (Object.keys(input).some(key => !['decisionId', 'allow', 'schedule'].includes(key))) throw new HttpError(400);
         const pending = await pendingDecision(storage, view?.docs[LiveDoc.definition.kind] as LiveState | undefined);
         if (!pending || pending.preview.id !== decisionId) throw new HttpError(409);
-        const result = await harness.signal(pending.taskId, decision, pending.key, { allow }, context);
+        const schedule = 'schedule' in input && allow && pending.preview.schedule && approvedRule(input.schedule, decisionId);
+        if ('schedule' in input && !schedule) throw new HttpError(400);
+        const result = await harness.signal(pending.taskId, decision, pending.key, schedule ? { allow, schedule } : { allow }, context);
         if (result !== 'delivered') throw new HttpError(409);
         return { decisionId };
       }
