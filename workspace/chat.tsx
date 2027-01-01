@@ -114,38 +114,30 @@ const guides = new Map([
 ]);
 const title = (name: string) => name.charAt(0).toUpperCase() + name.slice(1).replaceAll('-', ' ');
 
-export function Chat(props: ChatProps) {
-  const { visible, activity } = props;
-  const { data, draft, setDraft, pending, message, pendingId, sending, offline, notice, delivered,
-    selection, setSelection, clearPending, submit, reconnect } = useChatDelivery(props);
+function useSkillPicker(props: ChatProps, enabled: boolean, locked: boolean,
+  selection: string[], setSelection: (names: string[]) => void) {
+  const { visible, activity, denied, refreshId } = props;
   const [catalog, setCatalog] = useState<{ name: string; description: string }[] | null>();
   const [search, setSearch] = useState<string>();
-  const selected = pending?.kind === 'restored' ? pending.skills : selection;
   const query = search?.trim().toLowerCase().replace(/^\//, '') ?? '';
   const matches = catalog?.filter(skill => title(skill.name).toLowerCase().includes(query.replaceAll('-', ' '))) ?? [];
   const picker = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
-  const history = useRef<HTMLDivElement>(null);
-  const runs = data?.runs ?? [];
-  const current = runs.find(active) ?? runs.at(-1);
-  const busy = current && active(current);
-  const usage = current?.usage;
 
   useEffect(() => {
-    if (!visible || !data?.enabled) return;
+    if (!visible || !enabled) return;
     const controller = new AbortController();
     fetch('/api/skills', { cache: 'no-store', redirect: 'manual', signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]) })
       .then(async response => {
-        if (controller.signal.aborted || props.denied(response)) return;
+        if (controller.signal.aborted || denied(response)) return;
         if (!response.ok) throw Error();
         const items = await response.json();
         if (!controller.signal.aborted) setCatalog(items);
       }).catch(() => { if (!controller.signal.aborted) setCatalog(null); });
     return () => controller.abort();
-  }, [visible, data?.enabled, props.denied, props.refreshId]);
+  }, [visible, enabled, denied, refreshId]);
 
-  const blocked = sending || offline || !data?.enabled || !!data.paused;
-  const canPick = !blocked && !pending && !!catalog?.length;
+  const canPick = enabled && !locked && !!catalog?.length;
   const open = canPick && search !== undefined;
   useEffect(() => {
     if (!visible || activity || !canPick) setSearch(undefined);
@@ -167,6 +159,48 @@ export function Chat(props: ChatProps) {
     setSearch(undefined);
     composer.current?.focus();
   }
+
+  const menu = !!catalog?.length && <div ref={picker} onKeyDown={e => { if (e.key === 'Escape') close(); }} onBlur={e => {
+    if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) setSearch(undefined);
+  }}>
+    {open && <div className="skill-menu" role="group" aria-label="Choose skills">
+      <div className="skill-tools"><strong>Choose skills</strong><button type="button" aria-label="Close skill menu" onClick={close}><X/></button></div>
+      <input autoFocus autoComplete="off" aria-label="Search skills" placeholder="Search skills or type /work…" value={search}
+        onChange={e => setSearch(e.target.value)} onKeyDown={e => {
+          if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
+          e.preventDefault();
+          if (matches[0]) toggle(matches[0].name);
+        }}/>
+      {!matches.length && <p>No matching skill. Try work, memory or status.</p>}
+      {matches.map(({ name, description }) => {
+        const guide = guides.get(name);
+        const Icon = guide?.icon ?? Layers;
+        return <button type="button" className="skill-option" key={name} aria-pressed={selection.includes(name)} onClick={() => toggle(name)}>
+          <Icon/><span>{query ? '/' + name : title(name)}<small>{guide?.hint ?? description}</small></span>
+          <span>{selection.includes(name) && <Check/>}</span>
+        </button>;
+      })}
+      <div className="skill-tools"><button type="button" disabled={!selection.length} onClick={() => setSelection([])}>Clear all</button>
+        <small aria-live="polite">{selection.length} selected</small><button type="button" className="primary" onClick={close}>Done</button></div>
+    </div>}
+    <button type="button" className="skill-trigger" disabled={!canPick} aria-expanded={open}
+      onClick={() => open ? close() : setSearch('')}><Layers/>Skills<ChevronDown/></button>
+  </div>;
+  return { composer, menu, canPick, openSearch: () => setSearch(''), unavailable: enabled && catalog === null };
+}
+
+export function Chat(props: ChatProps) {
+  const { visible, activity } = props;
+  const { data, draft, setDraft, pending, message, pendingId, sending, offline, notice, delivered,
+    selection, setSelection, clearPending, submit, reconnect } = useChatDelivery(props);
+  const blocked = sending || offline || !data?.enabled || !!data.paused;
+  const selected = pending?.kind === 'restored' ? pending.skills : selection;
+  const { composer, menu, canPick, openSearch, unavailable } = useSkillPicker(props, !!data?.enabled, blocked || !!pending, selection, setSelection);
+  const history = useRef<HTMLDivElement>(null);
+  const runs = data?.runs ?? [];
+  const current = runs.find(active) ?? runs.at(-1);
+  const busy = current && active(current);
+  const usage = current?.usage;
 
   useEffect(() => {
     const pane = history.current;
@@ -224,7 +258,7 @@ export function Chat(props: ChatProps) {
           {pending && (restoring || notice) && !sending && <button onClick={clearPending}>Dismiss pending request</button>}
         </>}
         {data?.paused ? <p role="alert">{data.paused}</p> : data && !data.enabled && <p>Chat is disabled. Today and Workspace still work.</p>}
-        {catalog === null && data?.enabled && <small>Skills unavailable. Refresh to try again.</small>}
+        {unavailable && <small>Skills unavailable. Refresh to try again.</small>}
         <form onSubmit={event => {
           event.preventDefault();
           if (!canSend) return;
@@ -241,7 +275,7 @@ export function Chat(props: ChatProps) {
               if (canPick && input.inputType === 'insertText' && input.data === '/' && !input.isComposing && /(?:^|\s)\/$/.test(value.slice(0, pos))) {
                 setDraft(value.slice(0, pos - 1) + value.slice(pos));
                 e.currentTarget.setSelectionRange(pos - 1, pos - 1);
-                setSearch('');
+                openSearch();
               } else setDraft(value);
             }}
             onKeyDown={e => {
@@ -250,32 +284,7 @@ export function Chat(props: ChatProps) {
               }
             }}/>
           <div className="skill-tools">
-            <div ref={picker} onKeyDown={e => { if (e.key === 'Escape') close(); }} onBlur={e => {
-              if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) setSearch(undefined);
-            }}>
-              {open && <div className="skill-menu" role="group" aria-label="Choose skills">
-                <div className="skill-tools"><strong>Choose skills</strong><button type="button" aria-label="Close skill menu" onClick={close}><X/></button></div>
-                <input autoFocus autoComplete="off" aria-label="Search skills" placeholder="Search skills or type /work…" value={search}
-                  onChange={e => setSearch(e.target.value)} onKeyDown={e => {
-                    if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
-                    e.preventDefault();
-                    if (matches[0]) toggle(matches[0].name);
-                  }}/>
-                {!matches.length && <p>No matching skill. Try work, memory or status.</p>}
-                {matches.map(({ name, description }) => {
-                  const guide = guides.get(name);
-                  const Icon = guide?.icon ?? Layers;
-                  return <button type="button" className="skill-option" key={name} aria-pressed={selected.includes(name)} onClick={() => toggle(name)}>
-                    <Icon/><span>{query ? '/' + name : title(name)}<small>{guide?.hint ?? description}</small></span>
-                    <span>{selected.includes(name) && <Check/>}</span>
-                  </button>;
-                })}
-                <div className="skill-tools"><button type="button" disabled={!selection.length} onClick={() => setSelection([])}>Clear all</button>
-                  <small aria-live="polite">{selection.length} selected</small><button type="button" className="primary" onClick={close}>Done</button></div>
-              </div>}
-              {!!catalog?.length && <button type="button" className="skill-trigger" disabled={!canPick} aria-expanded={open}
-                onClick={() => open ? close() : setSearch('')}><Layers/>Skills<ChevronDown/></button>}
-            </div>
+            {menu || <span/>}
             <button className="primary" aria-label="Send message" disabled={!canSend}><ArrowUp/></button>
           </div>
         </form>
