@@ -1,4 +1,5 @@
 import { env } from 'node:process';
+import { localDay } from './schedule-time.ts';
 import { teams, type Feeds, type Game, type Preferences } from './schedule-types.ts';
 
 const paths = new Set([
@@ -21,11 +22,6 @@ function number(value: unknown, min: number, max: number): number {
 function array(value: unknown): unknown[] {
   if (!Array.isArray(value)) throw new Error('Invalid array');
   return value;
-}
-
-function day(at: number, zone: string): string {
-  const parts = new Intl.DateTimeFormat('en-US', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(at);
-  return ['year', 'month', 'day'].map(type => parts.find(part => part.type === type)!.value).join('-');
 }
 
 async function json(url: URL): Promise<Record<string, unknown>> {
@@ -85,7 +81,7 @@ async function weather(city: string, zone: string, now: number): Promise<Feeds['
   const location = object(array((await json(geocoding)).results)[0]);
   const latitude = number(location.latitude, -90, 90);
   const longitude = number(location.longitude, -180, 180);
-  const today = day(now, zone);
+  const today = localDay(now, zone);
   const forecast = new URL('https://api.open-meteo.com/v1/forecast');
   forecast.search = new URLSearchParams({
     latitude: String(latitude), longitude: String(longitude), timezone: zone, timeformat: 'unixtime',
@@ -99,7 +95,7 @@ async function weather(city: string, zone: string, now: number): Promise<Feeds['
   const dailyUnits = object(result.daily_units);
   if (units.temperature_2m !== '°C' || units.time !== 'unixtime' || dailyUnits.temperature_2m_max !== '°C' || dailyUnits.temperature_2m_min !== '°C' || dailyUnits.time !== 'unixtime') throw new Error('Unexpected units');
   const at = number(current.time, (now - 10_800_000) / 1000, (now + 900_000) / 1000) * 1000;
-  if (day(number(array(daily.time)[0], 0, 8.64e12) * 1000, zone) !== today) throw new Error('Wrong forecast day');
+  if (localDay(number(array(daily.time)[0], 0, 8.64e12) * 1000, zone) !== today) throw new Error('Wrong forecast day');
   const high = number(array(daily.temperature_2m_max)[0], -100, 70);
   const low = number(array(daily.temperature_2m_min)[0], -100, 70);
   const code = number(current.weather_code, 0, 99);
@@ -158,7 +154,7 @@ async function sports(league: 'nba' | 'nfl', preference: string, zone: string, n
   if (preference.length > 100) throw new Error('Invalid favorites');
   const favorites = [...new Set(preference.split(',').map(team => team.trim().toUpperCase()))];
   if (favorites.length > 5 || favorites.some(team => !teams[league].has(team))) throw new Error('Unknown favorite');
-  const today = day(now, zone);
+  const today = localDay(now, zone);
   const yesterday = dateOffset(today, -1);
   const end = dateOffset(today, 14);
   const url = new URL(`https://site.api.espn.com/apis/site/v2/sports/${league === 'nba' ? 'basketball/nba' : 'football/nfl'}/scoreboard`);
@@ -175,9 +171,9 @@ async function sports(league: 'nba' | 'nfl', preference: string, zone: string, n
     unique.set(id, game);
   }
   const games = [...unique.values()].sort((a, b) => a.start - b.start);
-  const selected = new Set(games.filter(game => day(game.start, zone) === yesterday && favorites.some(team => game.home === team || game.away === team)));
+  const selected = new Set(games.filter(game => localDay(game.start, zone) === yesterday && favorites.some(team => game.home === team || game.away === team)));
   for (const favorite of favorites) {
-    const next = games.find(game => (game.home === favorite || game.away === favorite) && game.start >= now && day(game.start, zone) <= end && (game.status === 'scheduled' || game.status === 'delayed'));
+    const next = games.find(game => (game.home === favorite || game.away === favorite) && game.start >= now && localDay(game.start, zone) <= end && (game.status === 'scheduled' || game.status === 'delayed'));
     if (next) selected.add(next);
   }
   return { at: Date.now(), games: [...selected].sort((a, b) => a.start - b.start) };
@@ -190,7 +186,7 @@ export async function readFeeds(preferences: Preferences, zone: string, now: num
     if (preferences[key].trim()) feeds[key === 'city' ? 'weather' : key] = null;
   }
   if (env.BRIEF_FEEDS_ENABLED !== '1') return feeds;
-  try { day(now, zone); } catch { return feeds; }
+  try { localDay(now, zone); } catch { return feeds; }
   const pending: Promise<void>[] = [];
   if (preferences.city.trim()) {
     pending.push(weather(preferences.city.trim(), zone, now).then(value => { feeds.weather = value; }).catch(() => {}));

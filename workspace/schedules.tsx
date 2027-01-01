@@ -48,6 +48,7 @@ function DeliveryCard({ item, customize, remind }: {
       {customize && <button onClick={customize}><SlidersHorizontal/>Customize</button>}</div>
     <h2>{item.title}</h2>
     <small>{formatScheduleTime(item.deliveredAt ?? item.due, zone)}</small>
+    {item.late && item.deliveredAt && <small>Originally due {formatScheduleTime(item.due, zone)}</small>}
     {item.retryAt && item.status === 'retry' && <p>Next attempt: {formatScheduleTime(item.retryAt,zone)}</p>}
     {item.missed > 0 && <p>Combined missed runs into one delivery. Missed: {item.missed}.</p>}
     {brief && <>
@@ -73,7 +74,8 @@ function DeliveryCard({ item, customize, remind }: {
 }
 
 export function ScheduleBoard({ denied, refreshId, today, manager }: Props) {
-  const [data,setData] = useState<Schedules & { paused: boolean }>();
+  const [data,setData] = useState<Schedules & { paused: boolean; page: number }>();
+  const [page,setPage] = useState(0);
   const [error,setError] = useState(false);
   const [notice,setNotice] = useState('');
   const [selected,select] = useState('');
@@ -85,13 +87,13 @@ export function ScheduleBoard({ denied, refreshId, today, manager }: Props) {
     async function load() {
       if (document.hidden) return;
       try {
-        const response = await fetch('/api/schedules',{ cache:'no-store', redirect:'manual',
+        const response = await fetch(page ? `/api/schedules?page=${page}` : '/api/schedules',{ cache:'no-store', redirect:'manual',
           signal:AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]) });
         if (controller.signal.aborted || denied(response)) return;
         if (!response.ok) throw Error();
         const result: Schedules & { paused: boolean } = await response.json();
         if (controller.signal.aborted) return;
-        setData(result);
+        setData({ ...result, page });
         setError(false);
         const due = result.paused ? Infinity : Math.min(...result.records.map(r=>r.next ?? Infinity));
         timer = window.setTimeout(load, Math.min(60000, Math.max(5000,due-Date.now()+1500)));
@@ -101,7 +103,7 @@ export function ScheduleBoard({ denied, refreshId, today, manager }: Props) {
     document.addEventListener('visibilitychange',resume);
     void load();
     return () => { controller.abort();clearTimeout(timer);document.removeEventListener('visibilitychange',resume); };
-  },[denied,refreshId,revision]);
+  },[denied,refreshId,revision,page]);
 
   const active = (data?.records ?? []).filter(r=>!r.cancelled && r.next !== null).sort((a,b)=>a.next!-b.next!);
   const current = active.find(r=>r.id===selected) ?? active[0];
@@ -148,6 +150,12 @@ export function ScheduleBoard({ denied, refreshId, today, manager }: Props) {
         <div className="buttons"><button className="primary" onClick={()=>open(current)}>Edit schedule</button>
           <button onClick={()=>open(current,true)}>Cancel schedule</button></div></section>}
     </div>}
-    {manager && data && <section><h2>Delivery history</h2>{cards.length ? cards : <p>No deliveries yet.</p>}</section>}
+    {manager && data && <section><div className="between"><h2>Delivery history</h2>
+      {!!data.pages && <div className="buttons">
+        <button disabled={!data.page} onClick={()=>setPage(data.page===data.pages ? 0 : data.page+1)}>Newer</button>
+        <small aria-live="polite">{data.page ? `Archive ${data.page} of ${data.pages}` : 'Latest'}</small>
+        <button disabled={data.page===1} onClick={()=>setPage(data.page ? data.page-1 : data.pages!)}>Older</button>
+      </div>}
+    </div>{cards.length ? cards : <p>No deliveries yet.</p>}</section>}
   </div>;
 }

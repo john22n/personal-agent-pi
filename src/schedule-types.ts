@@ -26,5 +26,4 @@ export type Delivery = {
   due: number; attempts: number; status: 'delivered' | 'retry' | 'failed';
   deliveredAt?: number; retryAt?: number; late: boolean; missed: number; brief?: Brief;
 };
-export type Schedules = { records: Schedule[]; deliveries: Delivery[] };
-export type ScheduleCommand = { commandId: string; record: Rule; cancel?: boolean };
+export type Schedules = { records: Schedule[]; deliveries: Delivery[]; pages?: number };

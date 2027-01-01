@@ -2,25 +2,22 @@ import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
 import {
   defineDoc, defineDocFamily, defineExtension, defineSignal, defineTask, ROOT_CONVERSATION_ID, type Harness, type TaskId,
 } from '@earendil-works/pi-durable';
-import { bool, compile, int, obj, oneOf, opt, str } from '@earendil-works/pi-schema';
+import { bool, compile, int, obj, opt, str } from '@earendil-works/pi-schema';
 import { Temporal } from '@js-temporal/polyfill';
 import { createHash } from 'node:crypto';
 import { readFeeds } from './brief-feeds.ts';
 import { type CommandReceipts, findReceipt, recordReceipt } from './command-receipts.ts';
 import { localDay, resolveTime } from './schedule-time.ts';
-import { validScheduleRule } from './schedule-rule.ts';
+import { ruleFields, validScheduleRule } from './schedule-rule.ts';
 import type { Brief, Delivery, Schedule, Schedules } from './schedule-types.ts';
 import { HttpError, uuidV4 } from './http.ts';
 import { workspace } from './workspace.ts';
 
 const uuid = str({ pattern: uuidV4.source });
-const preference = str({ maxLength: 80 });
 const validCommand = compile(obj({
   commandId: uuid, cancel: opt(bool()),
   record: obj({
-    id: uuid, revision: int({ minimum: 0, exclusiveMaximum: Number.MAX_SAFE_INTEGER }),
-    title: str(), kind: oneOf(['reminder', 'brief']), date: str(), time: str(), zone: str({ maxLength: 100 }),
-    daily: bool(), preferences: opt(obj({ city: preference, nba: preference, nfl: preference })),
+    ...ruleFields, id: uuid, revision: int({ minimum: 0, exclusiveMaximum: Number.MAX_SAFE_INTEGER }),
   }),
 })).check;
 
@@ -45,9 +42,18 @@ const retired = defineDocFamily<{ used: boolean }, null>({
   initial: () => ({ used: false }), checkpointWhen: () => true,
 });
 
-export async function readSchedules(harness: Harness): Promise<Schedules> {
-  const { records, deliveries } = await harness.snapshot(schedules, context) ?? schedules.definition.initial();
-  return { records, deliveries };
+const history = defineDocFamily<{ deliveries: Delivery[] }, null>({
+  kind: 'owner.schedules.history', version: 1, scope: 'session', family: true,
+  initial: () => ({ deliveries: [] }), checkpointWhen: () => true,
+});
+
+export async function readSchedules(harness: Harness, page = 0): Promise<Schedules> {
+  const { records, deliveries, pages } = await harness.snapshot(schedules, context) ?? schedules.definition.initial();
+  if (!page) return { records, deliveries, ...(pages && { pages }) };
+  if (!pages || page > pages) throw new HttpError(404);
+  const archived = await harness.snapshot(history, String(page), context);
+  if (!archived) throw new HttpError(503);
+  return { records, deliveries: archived.deliveries, pages };
 }
 
 const done = { status: 'terminal', outcome: { status: 'completed', result: null } } as const;
@@ -65,20 +71,6 @@ function occurrence(rule: Schedule, first: number, now: number) {
   const missed = Math.max(0, day.until(latest).days);
   const date = day.add({ days: missed });
   return { due: missed ? at(date) : first, missed, next: at(date.add({ days: 1 })) };
-}
-
-function recordDelivery(deliveries: Delivery[], delivery: Delivery) {
-  const retry = deliveries.findIndex(d => d.scheduleId === delivery.scheduleId && d.status === 'retry');
-  if (retry !== -1) deliveries[retry] = delivery;
-  else if (deliveries.length < 32) deliveries.push(delivery);
-  else {
-    // Replace in place to keep deltas small; at most 16 active schedules can be retrying.
-    let oldest = -1;
-    for (const [i, d] of deliveries.entries()) {
-      if (d.status !== 'retry' && (oldest < 0 || d.due < deliveries[oldest].due)) oldest = i;
-    }
-    deliveries[oldest] = delivery;
-  }
 }
 
 function deliveryTask(readChat?: ReadChat) {
@@ -147,7 +139,17 @@ function deliveryTask(readChat?: ReadChat) {
             delivery.status = 'retry';
             delivery.retryAt = at + attempts * 60000;
           }
-          recordDelivery(doc.deliveries, delivery);
+          const retry = doc.deliveries.findIndex(d => d.scheduleId === rule.id && d.status === 'retry');
+          if (retry !== -1) doc.deliveries[retry] = delivery;
+          else doc.deliveries.push(delivery);
+          if (doc.deliveries.length > 32) {
+            // At most 16 retries can be pending. Freeze the oldest 16 settled results atomically.
+            const batch = doc.deliveries.filter(d => d.status !== 'retry').slice(0, 16);
+            const ids = new Set(batch.map(d => d.id));
+            doc.pages = (doc.pages ?? 0) + 1;
+            (await tx.doc(history, String(doc.pages), null)).deliveries = batch;
+            doc.deliveries = doc.deliveries.filter(d => !ids.has(d.id));
+          }
           if (delivery.retryAt) return sleep(delivery.retryAt);
           current.next = next;
           if (next !== null) return sleep(next);

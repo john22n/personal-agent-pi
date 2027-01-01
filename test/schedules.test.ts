@@ -121,15 +121,21 @@ test('DST recovery delivers each late reminder but one brief from current tasks 
   });
 });
 
-test('daily reminders retain every occurrence after more than sixteen missed days', async t => {
+test('daily reminders remain accessible across multiple history pages after downtime and restart', async t => {
   const { harness, open } = await setup(t);
   await saveSchedule(harness, command({ daily: true }));
-  const reopened = await open(Date.parse('2027-04-02T14:00Z'));
+  const reopened = await open(Date.parse('2027-05-02T14:00Z'));
   await t.waitFor(async () => assert.equal((await readSchedules(reopened)).records[0].next,
-    Date.parse('2027-04-03T13:00Z')));
-  const { deliveries } = await readSchedules(reopened);
-  assert.equal(deliveries.length, 21);
-  assert.equal(new Set(deliveries.map(d => d.due)).size, 21);
+    Date.parse('2027-05-03T13:00Z')), { timeout: 15000 });
+  const recovered = await open(Date.parse('2027-05-02T15:00Z'));
+  const latest = await readSchedules(recovered);
+  assert.ok(latest.pages && latest.pages >= 2);
+  const deliveries = [...latest.deliveries];
+  for (let page = latest.pages; page > 0; page--) {
+    deliveries.push(...(await readSchedules(recovered, page)).deliveries);
+  }
+  assert.equal(deliveries.length, 51);
+  assert.equal(new Set(deliveries.map(d => d.due)).size, 51);
   assert.equal(Math.min(...deliveries.map(d => d.due)), due);
   assert.ok(deliveries.every(d => d.status === 'delivered' && d.missed === 0));
 });

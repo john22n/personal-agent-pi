@@ -4,10 +4,10 @@ import {
   type ConversationId, type Harness,
   type LiveState, type Storage, type ToolExecutionApi, type ToolExecutionResult,
 } from '@earendil-works/pi-durable';
-import { bool, compile, lit, obj, oneOf, opt, str } from '@earendil-works/pi-schema';
+import { bool, compile, lit, obj, opt, str } from '@earendil-works/pi-schema';
 import { readSchedules, saveSchedule } from './schedules.ts';
 import { resolveTime } from './schedule-time.ts';
-import { validScheduleRule } from './schedule-rule.ts';
+import { proposalFields, ruleFields, validScheduleRule } from './schedule-rule.ts';
 import type { Rule } from './schedule-types.ts';
 import { saveWorkspace, titleLimit, validTitle } from './workspace.ts';
 import { uuidV4 } from './http.ts';
@@ -21,16 +21,10 @@ export const chat = defineDoc<{ conversationId?: ConversationId }>({
 export const taskTool = 'workspace_create_task';
 export const scheduleTool = 'schedules_propose';
 export const statusTool = 'schedules_status';
-export type Preview = { id: string; title: string; schedule?: Rule; next?: number };
-const proposal = {
-  title: str({ minLength: 1, maxLength: titleLimit }), kind: oneOf(['reminder', 'brief']),
-  date: str({ pattern: '^\\d{4}-\\d{2}-\\d{2}$' }), time: str({ pattern: '^\\d{2}:\\d{2}$' }),
-  zone: str({ minLength: 1, maxLength: 100 }), daily: bool(),
-};
-const preference = str({ maxLength: 80 });
-const scheduleSchema = obj({ ...proposal, id: str(), revision: lit(0),
-  preferences: opt(obj({ city: preference, nba: preference, nfl: preference })),
-});
+export type Preview = { id: string; title: string } & (
+  { schedule?: never; next?: never } | { schedule: Rule; next: number }
+);
+const scheduleSchema = obj({ ...ruleFields, id: str(), revision: lit(0) });
 const validRule = compile(scheduleSchema).check;
 export const decision = defineSignal({ name: 'owner.create_task', version: 1,
   schema: obj({ allow: bool(), schedule: opt(scheduleSchema) }) });
@@ -99,7 +93,7 @@ export function workspaceExtension(session: () => Harness, enabled: boolean, cat
         return taskResult(result instanceof Response ? 'conflict' : 'created');
       },
     }), defineTool({
-      name: scheduleTool, parameters: obj(proposal), replay: 'safe', callers: ['model'],
+      name: scheduleTool, parameters: obj(proposalFields), replay: 'safe', callers: ['model'],
       description: 'With the Schedules skill, propose a new in-app reminder or daily brief for owner approval. Use YYYY-MM-DD, HH:mm and an IANA zone.',
       async execute({ title, kind, date, time, zone, daily }, api, ctx) {
         const failure = (details: string): ToolExecutionResult => ({ isError: true, details,
@@ -154,12 +148,11 @@ export async function pendingDecision(storage: Storage, live?: LiveState) {
   if (!preview || typeof preview !== 'object' || !('id' in preview) || !('title' in preview)) return;
   const { id, title } = preview;
   if (typeof id !== 'string' || !uuidV4.test(id) || !validTitle(title)) return;
-  const checked: Preview = { id, title };
+  let checked: Preview = { id, title };
   if (slot.name === scheduleTool) {
     const rule = approvedRule('schedule' in preview && preview.schedule, id);
     if (!rule || rule.title !== title) return;
-    checked.schedule = rule;
-    checked.next = resolveTime(rule.date, rule.time, rule.zone);
+    checked = { id, title, schedule: rule, next: resolveTime(rule.date, rule.time, rule.zone) };
   }
   if (JSON.stringify(checked) !== key) return;
   return { taskId: task.id, key, preview: checked };
