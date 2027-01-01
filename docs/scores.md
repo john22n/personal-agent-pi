@@ -27,18 +27,22 @@ server's per-team defaults on this device, and its timezone selector changes
 display times only. The server timezone still defines the schedule day. The
 browser saves these preferences locally, never in model context or upstream.
 Use previous/next, swipe, or pause the five-second rotation. Reduced motion
-starts paused. Opening the scoreboard stops rotation but keeps results fresh.
+starts paused. A paused game stays selected by league and ID across ranking
+changes. Opening the scoreboard stops rotation but keeps results fresh.
+When storage is blocked, preferences apply in memory only.
 
 ## Response contract
 
 `source`, `timezone`, `leagues.nba`, `leagues.nfl` and one ordered `games` array
 cover the selected local schedule day. Filter by `league` without reordering.
 Favorites precede other teams; within each group live games come first, then
-start time (unknown last), league and game ID. Times are RFC 3339 instants.
+start time (unknown last), league and game ID. `scheduleOrder` preserves that
+last tie-break sequence across local preference changes. Times are RFC 3339 instants.
 Use `scheduled_at` for tipoff or kickoff and `updated_at` for each score.
 Missing scores are null. `complete` and `closed` mean final. Keep delayed,
 suspended and postponed labels distinct. Only show Live when `live` is true,
-the league is `ok` and the game update is still less than 90 seconds old.
+the league is `ok` and the game update is younger than `liveWindowMs` (90 seconds).
+Live clock and possession come from the same snapshot as the score.
 
 Each league reports the schedule `date`, the latest game update `sourceAt`
 (null for an empty board), and last successful validation `checkedAt`. An

@@ -18,8 +18,10 @@ import (
 	_ "time/tzdata"
 )
 
+const liveWindow = 90 * time.Second
+
 type snapshot struct {
-	Date      string     `json:"date,omitempty"`
+	Date      string     `json:"date"`
 	State     string     `json:"state"`
 	SourceAt  *time.Time `json:"sourceAt"`
 	CheckedAt *time.Time `json:"checkedAt"`
@@ -27,7 +29,8 @@ type snapshot struct {
 }
 
 type leagueCache struct {
-	mu sync.Mutex
+	league string
+	mu     sync.Mutex
 	snapshot
 	next time.Time
 	etag string
@@ -42,19 +45,25 @@ type board struct {
 	nba, nfl  leagueCache
 }
 
+func newBoard() *board {
+	return &board{nba: leagueCache{league: "nba"}, nfl: leagueCache{league: "nfl"}, now: time.Now, favorites: map[string]bool{}}
+}
+
 // Hold only this league's lock during its bounded upstream request. Published
 // slices are immutable; a refresh replaces the entire snapshot's game list.
-func (b *board) read(l *leagueCache, league string) snapshot {
+func (b *board) read(l *leagueCache) snapshot {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := b.now().UTC()
 	if !now.Before(l.next) {
 		l.next = now.Add(30 * time.Second)
-		if b.refresh(l, league, now.In(b.zone).Format(time.DateOnly), now) == nil {
+		date := now.In(b.zone).Format(time.DateOnly)
+		if b.refresh(l, date, now) == nil {
 			checked := b.now().UTC()
 			l.CheckedAt = &checked
 			l.State = "ok"
 		} else if l.CheckedAt == nil {
+			l.Date = date
 			l.State = "unavailable"
 		} else {
 			l.State = "stale"
@@ -70,33 +79,21 @@ func (b *board) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nba := make(chan snapshot, 1)
-	go func() { nba <- b.read(&b.nba, "nba") }()
-	nfl := b.read(&b.nfl, "nfl")
+	go func() { nba <- b.read(&b.nba) }()
+	nfl := b.read(&b.nfl)
 	leagues := map[string]snapshot{"nba": <-nba, "nfl": nfl}
 	now := b.now()
 	games := []game{}
 	for _, l := range leagues {
 		for _, g := range l.Games {
 			age := now.Sub(g.Updated)
-			g.Live = g.Live && l.State == "ok" && age >= 0 && age < 90*time.Second
+			g.Live = g.Live && l.State == "ok" && age >= 0 && age < liveWindow
 			g.HomeFavorite, g.AwayFavorite = b.favorites[g.HomeID], b.favorites[g.AwayID]
 			g.Favorite = g.HomeFavorite || g.AwayFavorite
 			games = append(games, g)
 		}
 	}
 	slices.SortFunc(games, func(a, c game) int {
-		if a.Favorite != c.Favorite {
-			if a.Favorite {
-				return -1
-			}
-			return 1
-		}
-		if a.Live != c.Live {
-			if a.Live {
-				return -1
-			}
-			return 1
-		}
 		if a.Start != nil && c.Start != nil {
 			if d := a.Start.Compare(*c.Start); d != 0 {
 				return d
@@ -109,8 +106,27 @@ func (b *board) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return cmp.Or(cmp.Compare(a.League, c.League), cmp.Compare(a.ID, c.ID))
 	})
+	// Keep the exact schedule order when device favorites or live badges change.
+	for i := range games {
+		games[i].ScheduleOrder = i
+	}
+	slices.SortStableFunc(games, func(a, c game) int {
+		if a.Favorite != c.Favorite {
+			if a.Favorite {
+				return -1
+			}
+			return 1
+		}
+		if a.Live != c.Live {
+			if a.Live {
+				return -1
+			}
+			return 1
+		}
+		return 0
+	})
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{"source": "Statpad", "timezone": b.zone.String(), "leagues": leagues, "games": games})
+	json.NewEncoder(w).Encode(map[string]any{"source": "Statpad", "timezone": b.zone.String(), "liveWindowMs": liveWindow.Milliseconds(), "leagues": leagues, "games": games})
 }
 
 func main() {
@@ -127,9 +143,11 @@ func main() {
 	if err != nil || zone == time.Local {
 		log.Fatal("invalid scores timezone")
 	}
-	b := board{zone: zone, key: key, now: time.Now, favorites: map[string]bool{}, client: &http.Client{
+	b := newBoard()
+	b.zone, b.key = zone, key
+	b.client = &http.Client{
 		Timeout: 4 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}}
+	}
 	for _, id := range strings.Split(os.Getenv("SCORES_FAVORITES"), ",") {
 		b.favorites[strings.TrimSpace(id)] = true
 	}
@@ -139,7 +157,7 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	server := http.Server{Handler: &b, ReadTimeout: 5 * time.Second, WriteTimeout: 6 * time.Second, IdleTimeout: 10 * time.Second}
+	server := http.Server{Handler: b, ReadTimeout: 5 * time.Second, WriteTimeout: 6 * time.Second, IdleTimeout: 10 * time.Second}
 	go func() { <-ctx.Done(); server.Close() }()
 	if err := server.Serve(listener); err != http.ErrServerClosed {
 		log.Fatal("score server stopped")

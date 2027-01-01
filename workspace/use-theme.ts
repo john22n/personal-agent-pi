@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
+import { preference, savePreference } from './preferences.ts';
 
 export function useTheme() {
-  const [theme, setTheme] = useState(() => localStorage.getItem('appearance') || 'System');
+  const [theme, setTheme] = useState(() => preference('appearance') || 'System');
   useEffect(() => {
     const system = matchMedia('(prefers-color-scheme: dark)');
     function apply() {
@@ -9,7 +10,7 @@ export function useTheme() {
     }
     apply();
     system.addEventListener('change', apply);
-    localStorage.setItem('appearance', theme);
+    savePreference('appearance', theme);
     return () => system.removeEventListener('change', apply);
   }, [theme]);
   return [theme, setTheme] as const;

@@ -1,14 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { ArrowUpRight, ChevronLeft, ChevronRight, Pause, Play, Star, X } from 'lucide-react';
-import { leagues, orderGames, starred, type Board, type Game, type League, type Side, type Stars } from './scoreboard.ts';
+import { labels, leagues, orderGames, starred, type Board, type Game, type League, type Side, type Stars } from './scoreboard.ts';
+import { preference, savePreference } from './preferences.ts';
 import './scores.css';
 
 type Props = { denied: (response: Response) => boolean; refreshId: number };
 const sides = ['away', 'home'] as const;
 const zones = ['America/New_York', 'America/Chicago', 'America/Denver', 'America/Los_Angeles', 'UTC'];
-const labels: Record<string, string> = { closed: 'Final', complete: 'Final', time_tbd: 'Time TBD', created: 'Scheduled',
-  scheduled: 'Scheduled', postponed: 'Postponed', cancelled: 'Cancelled', delayed: 'Delayed', suspended: 'Suspended' };
 
 function useScores({ denied, refreshId }: Props, open: boolean) {
   const strip = useRef<HTMLDivElement>(null);
@@ -51,8 +50,10 @@ function useScores({ denied, refreshId }: Props, open: boolean) {
           setBoard(null);
           return;
         }
-        if (!Array.isArray(data.games) || !leagues.every(l => data.leagues?.[l]?.state)
+        if (!Number.isSafeInteger(data.liveWindowMs) || data.liveWindowMs <= 0
+          || !Array.isArray(data.games) || !leagues.every(l => data.leagues?.[l]?.state)
           || data.games.some((g: Game) => !leagues.includes(g.league) || typeof g.id !== 'string'
+            || !Number.isSafeInteger(g.scheduleOrder) || !Object.hasOwn(labels, g.status)
             || !Number.isFinite(Date.parse(g.updated_at)))) throw Error();
         new Intl.DateTimeFormat('en-US', { timeZone: data.timezone });
         setBoard(data);
@@ -107,12 +108,12 @@ export function Scores(props: Props) {
   const [open, setOpen] = useState(false);
   const { strip, board, offline, active } = useScores(props, open);
   const [filter, setFilter] = useState<League | 'all'>('all');
-  const [index, setIndex] = useState(0);
+  const [gameKey, setGameKey] = useState<string>();
   const [paused, setPaused] = useState(() => matchMedia('(prefers-reduced-motion: reduce)').matches);
   const [stars, setStars] = useState<Stars>(() => {
-    try { return JSON.parse(localStorage.getItem('score-stars') || '{}') ?? {}; } catch { return {}; }
+    try { return JSON.parse(preference('score-stars') || '{}') ?? {}; } catch { return {}; }
   });
-  const [zone, setZone] = useState(() => localStorage.getItem('score-zone') || '');
+  const [zone, setZone] = useState(() => preference('score-zone') || '');
   const [now, setNow] = useState(Date.now);
   const touch = useRef<{ x: number; y: number } | null>(null);
   const opener = useRef<HTMLElement | null>(null);
@@ -120,8 +121,13 @@ export function Scores(props: Props) {
   const games = board ? orderGames(board, stars, Math.max(now, Date.now()), offline)
     .filter(g => filter === 'all' || g.league === filter) : [];
   const count = games.length;
-  const current = games[count ? index % count : 0];
-  const expires = Math.min(...games.filter(g => g.live).map(g => Date.parse(g.updated_at) + 90_000));
+  const index = Math.max(0, games.findIndex(g => g.key === gameKey));
+  const current = games[index];
+  const next = games[index + 1]?.key ?? games[0]?.key;
+  useEffect(() => {
+    if (gameKey !== current?.key) setGameKey(current?.key);
+  }, [gameKey, current?.key]);
+  const expires = Math.min(...games.filter(g => g.live).map(g => g.expires));
   useEffect(() => {
     if (!active || !Number.isFinite(expires)) return;
     const timeout = setTimeout(() => setNow(Date.now()), Math.max(1, expires - Date.now()));
@@ -129,9 +135,9 @@ export function Scores(props: Props) {
   }, [active, expires]);
   useEffect(() => {
     if (!active || open || paused || count < 2) return;
-    const timer = setTimeout(() => setIndex(i => (i + 1) % count), 5000);
+    const timer = setTimeout(() => setGameKey(next), 5000);
     return () => clearTimeout(timer);
-  }, [active, open, paused, count, index, filter]);
+  }, [active, open, paused, count, next, filter]);
   useEffect(() => {
     const motion = matchMedia('(prefers-reduced-motion: reduce)');
     function stop() { if (motion.matches) setPaused(true); }
@@ -143,18 +149,18 @@ export function Scores(props: Props) {
   const format = new Intl.DateTimeFormat('en-US', { timeZone, month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' });
   const time = (value?: string | null) => value && Number.isFinite(Date.parse(value)) ? format.format(new Date(value)) : '';
   const filters = <div className="score-filters" role="group" aria-label="Filter games">
-    {(['all', ...leagues] as const).map(l => <button key={l} aria-pressed={filter === l} onClick={() => { setFilter(l); setIndex(0); }}>
+    {(['all', ...leagues] as const).map(l => <button key={l} aria-pressed={filter === l} onClick={() => { setFilter(l); setGameKey(undefined); }}>
       {l === 'all' ? 'All' : l.toUpperCase()}</button>)}
   </div>;
   function status(g: typeof current) {
     const clock = g.clock_seconds;
-    const live = [g.status === 'halftime' ? 'Halftime' : 'Live', g.period && quarter(g.period),
+    const live = [g.label, g.period && quarter(g.period),
       clock != null && `${Math.floor(clock/60)}:${String(clock%60).padStart(2,'0')}`].filter(Boolean).join(' · ');
     return <span className="score-state"><b>{g.league.toUpperCase()}</b>
       <span className={g.live ? 'on-air' : g.stale ? 'score-warning' : ''}>
-        {g.stale ? [labels[g.status], 'Stale'].filter(Boolean).join(' · ') : g.live ? live : labels[g.status] ?? 'Unknown'}</span></span>;
+        {g.stale ? [g.label, 'Stale'].filter(Boolean).join(' · ') : g.live ? live : g.label}</span></span>;
   }
-  function advance(delta: number) { if (count > 1) setIndex(i => (i + delta + count) % count); }
+  function advance(delta: number) { if (count > 1) setGameKey(games[(index + delta + count) % count].key); }
   const sources = leagues.filter(l => filter === 'all' || l === filter).map(l => {
     const feed = board?.leagues[l];
     const state = !feed || feed.state === 'unavailable' ? 'Unavailable' : offline || feed.state === 'stale' ? 'Stale' : '';
@@ -167,7 +173,7 @@ export function Scores(props: Props) {
       <section className="ticker" aria-label="Sports scores">
         <div className="score-tools">{filters}
           <div className="score-controls">
-            {count > 0 && <small>{index % count + 1}/{count}</small>}
+            {count > 0 && <small>{index + 1}/{count}</small>}
             <button disabled={count < 2} aria-label="Previous game" onClick={() => advance(-1)}><ChevronLeft/></button>
             <button disabled={count < 2} aria-label={paused ? 'Play ticker' : 'Pause ticker'} onClick={() => setPaused(!paused)}>{paused ? <Play/> : <Pause/>}</button>
             <button disabled={count < 2} aria-label="Next game" onClick={() => advance(1)}><ChevronRight/></button>
@@ -199,7 +205,7 @@ export function Scores(props: Props) {
         onCloseAutoFocus={e => { e.preventDefault(); opener.current?.focus({preventScroll:true}); }}>
         <div className="score-row"><Dialog.Title>Scoreboard</Dialog.Title><Dialog.Close aria-label="Close scoreboard"><X/></Dialog.Close></div>
         <div className="score-row">{filters}
-          <select aria-label="Display time zone" value={zone} onChange={e => { setZone(e.target.value); localStorage.setItem('score-zone', e.target.value); }}>
+          <select aria-label="Display time zone" value={zone} onChange={e => { setZone(e.target.value); savePreference('score-zone', e.target.value); }}>
             <option value="">Default zone</option>
             {zones.map(z => <option key={z} value={z}>{z.replace('America/', '').replace('_', ' ')}</option>)}
           </select>
@@ -207,14 +213,14 @@ export function Scores(props: Props) {
         <Dialog.Description>Star teams to show them first on this device.</Dialog.Description>
         {sources.map(s => <small key={s.text} className={s.state ? 'score-warning' : ''}>{board?.source && `${board.source} · `}{s.text}</small>)}
         {!count && <p className="empty">{empty}</p>}
-        {games.map(g => <article key={`${g.league}:${g.id}`} className="score-card" tabIndex={-1} ref={g === current ? selected : undefined}>
+        {games.map(g => <article key={g.key} className="score-card" tabIndex={-1} ref={g === current ? selected : undefined}>
           <div className="score-row">{status(g)}<small>Updated {time(g.updated_at)}</small></div>
           {g.scheduled_at && g.scheduled && <small>Starts {time(g.scheduled_at)}</small>}
           {sides.map(side => {
             const id = g[`${side}_team_id`], name = teamLabel(g, side, true), favorite = starred(g, side, stars);
             return <div className="score-club" key={side}><button aria-label={`Favorite ${name}`} aria-pressed={favorite} onClick={() => {
               const next = { ...stars, [id]: !favorite };
-              setStars(next); setIndex(0); localStorage.setItem('score-stars', JSON.stringify(next));
+              setStars(next); savePreference('score-stars', JSON.stringify(next));
             }}><Star/></button>{name}<b>{g[`${side}_score`]}</b></div>;
           })}
           <Matchup game={g} start={time(g.scheduled_at)}/>

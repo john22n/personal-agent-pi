@@ -44,23 +44,26 @@ type situation struct {
 	} `json:"basketball,omitempty"`
 }
 
+type gameStatus string
+
 type game struct {
-	ID         string        `json:"id"`
-	League     string        `json:"league"`
-	HomeID     string        `json:"home_team_id"`
-	AwayID     string        `json:"away_team_id"`
-	Home       string        `json:"home_team_alias,omitempty"`
-	Away       string        `json:"away_team_alias,omitempty"`
-	HomeMarket string        `json:"home_team_market,omitempty"`
-	AwayMarket string        `json:"away_team_market,omitempty"`
-	HomeName   string        `json:"home_team_name,omitempty"`
-	AwayName   string        `json:"away_team_name,omitempty"`
-	Periods    []periodScore `json:"period_scores,omitempty"`
-	HomeScore  *int          `json:"home_score"`
-	AwayScore  *int          `json:"away_score"`
-	Status     string        `json:"status"`
-	Start      *time.Time    `json:"scheduled_at"`
-	Updated    time.Time     `json:"updated_at"`
+	ScheduleOrder int           `json:"scheduleOrder"`
+	ID            string        `json:"id"`
+	League        string        `json:"league"`
+	HomeID        string        `json:"home_team_id"`
+	AwayID        string        `json:"away_team_id"`
+	Home          string        `json:"home_team_alias,omitempty"`
+	Away          string        `json:"away_team_alias,omitempty"`
+	HomeMarket    string        `json:"home_team_market,omitempty"`
+	AwayMarket    string        `json:"away_team_market,omitempty"`
+	HomeName      string        `json:"home_team_name,omitempty"`
+	AwayName      string        `json:"away_team_name,omitempty"`
+	Periods       []periodScore `json:"period_scores,omitempty"`
+	HomeScore     *int          `json:"home_score"`
+	AwayScore     *int          `json:"away_score"`
+	Status        gameStatus    `json:"status"`
+	Start         *time.Time    `json:"scheduled_at"`
+	Updated       time.Time     `json:"updated_at"`
 	situation
 	HomeFavorite bool `json:"home_favorite"`
 	AwayFavorite bool `json:"away_favorite"`
@@ -136,7 +139,7 @@ func parseStatpadGames(data []byte, league string) ([]game, error) {
 			}
 		}
 		g.Live, g.Favorite = false, false
-		g.situation = states[g.ID].situation
+		g.situation = situation{}
 		switch g.Status {
 		case "scheduled", "created", "time_tbd":
 			g.HomeScore, g.AwayScore = nil, nil
@@ -146,9 +149,11 @@ func parseStatpadGames(data []byte, league string) ([]game, error) {
 		case "inprogress", "halftime":
 			if s, ok := states[g.ID]; ok && !s.Updated.Before(g.Updated) {
 				g.HomeScore, g.AwayScore, g.Updated = s.Home, s.Away, s.Updated
+				g.situation = s.situation
 			}
 			g.Live = row.Started && row.Phase == "live" && g.HomeScore != nil && g.AwayScore != nil
 		case "complete", "closed", "delayed", "suspended", "postponed", "cancelled":
+			g.situation = states[g.ID].situation
 		default:
 			return nil, invalid
 		}
@@ -165,9 +170,9 @@ func parseStatpadGames(data []byte, league string) ([]game, error) {
 	return games, nil
 }
 
-func (b *board) refresh(l *leagueCache, league, date string, now time.Time) error {
+func (b *board) refresh(l *leagueCache, date string, now time.Time) error {
 	q := url.Values{"date": {date}, "tz": {b.zone.String()}}
-	req, err := http.NewRequest("GET", "https://api.statpad.dev/v1/"+league+"/games?"+q.Encode(), nil)
+	req, err := http.NewRequest("GET", "https://api.statpad.dev/v1/"+l.league+"/games?"+q.Encode(), nil)
 	if err != nil {
 		return err
 	}
@@ -203,7 +208,7 @@ func (b *board) refresh(l *leagueCache, league, date string, now time.Time) erro
 	if res.StatusCode != 200 {
 		return invalid
 	}
-	games, err := parseStatpadGames(data, league)
+	games, err := parseStatpadGames(data, l.league)
 	if err != nil {
 		return err
 	}

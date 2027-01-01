@@ -27,8 +27,9 @@ const sample = `{"data":[
  "live_states":[{"game_id":"one","home_score":0,"away_score":12,"period":1,"clock_seconds":50,"updated_at":"2026-01-01T00:59:50Z"}],"next_cursor":null}`
 
 type result struct {
-	Games   []game
-	Leagues map[string]snapshot
+	LiveWindowMs int
+	Games        []game
+	Leagues      map[string]snapshot
 }
 
 func read(t *testing.T, b *board) result {
@@ -49,7 +50,10 @@ func TestSharedRefreshAndIndependentRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	var calls atomic.Int32
-	b := board{now: func() time.Time { return now }, zone: zone, key: "fixture", favorites: map[string]bool{"d": true}, client: &http.Client{Transport: transport(func(r *http.Request) *http.Response {
+	b := newBoard()
+	b.now, b.zone, b.key = func() time.Time { return now }, zone, "fixture"
+	b.favorites["d"] = true
+	b.client = &http.Client{Transport: transport(func(r *http.Request) *http.Response {
 		calls.Add(1)
 		if r.URL.Host != "api.statpad.dev" || r.URL.Scheme != "https" || r.Header.Get("Authorization") != "Bearer fixture" || r.URL.RawQuery != "date=2025-12-31&tz=America%2FNew_York" {
 			t.Error("unexpected request")
@@ -70,30 +74,45 @@ func TestSharedRefreshAndIndependentRecovery(t *testing.T) {
 			return reply(304, "")
 		}
 		return reply(200, sample)
-	})}}
+	})}
 	var wg sync.WaitGroup
 	for range 16 {
-		wg.Go(func() { read(t, &b) })
+		wg.Go(func() { read(t, b) })
 	}
 	wg.Wait()
-	first := read(t, &b)
+	first := read(t, b)
+	if first.Leagues["nfl"].Date != "2025-12-31" || first.LiveWindowMs != 90000 {
+		t.Fatalf("missing requested day or live window: %+v", first)
+	}
 	if calls.Load() != 2 || first.Leagues["nfl"].State != "unavailable" || len(first.Games) != 2 || first.Games[0].Status != "postponed" || first.Games[0].HomeScore != nil || !first.Games[1].Live || *first.Games[1].HomeScore != 0 || *first.Games[1].AwayScore != 12 {
 		t.Fatalf("bad first board: %+v", first)
 	}
 	now = now.Add(30 * time.Second)
-	next := read(t, &b)
+	next := read(t, b)
 	n := next.Leagues["nba"]
 	if n.State != "stale" || !n.CheckedAt.Equal(*first.Leagues["nba"].CheckedAt) || next.Games[1].Live || next.Leagues["nfl"].State != "ok" || next.Leagues["nfl"].SourceAt != nil {
 		t.Fatalf("bad fallback: %+v", next)
 	}
 	now = now.Add(30 * time.Second)
-	fresh := read(t, &b)
+	fresh := read(t, b)
 	if !fresh.Games[1].Live || !fresh.Leagues["nba"].SourceAt.Equal(*n.SourceAt) || !fresh.Leagues["nba"].CheckedAt.Equal(now) {
 		t.Fatal("304 must recover without advancing source time")
 	}
 	now = now.Add(20 * time.Second)
-	if read(t, &b).Games[1].Live || calls.Load() != 6 {
+	if read(t, b).Games[1].Live || calls.Load() != 6 {
 		t.Fatal("cached badge must expire without polling")
+	}
+}
+
+func TestNewerScoreDiscardsOlderSituation(t *testing.T) {
+	data := strings.Replace(sample, `"updated_at":"2026-01-01T00:58:00Z"`, `"home_score":3,"away_score":12,"updated_at":"2026-01-01T01:00:00Z"`, 1)
+	games, err := parseStatpadGames([]byte(data), "nba")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := games[0]
+	if !g.Live || *g.HomeScore != 3 || g.Clock != nil || g.Period != nil {
+		t.Fatalf("mixed score and situation: %+v", g)
 	}
 }
 
@@ -123,7 +142,7 @@ func TestFeedValidation(t *testing.T) {
 	details := strings.Replace(sample, `"period":1`, `"period":1,"possession_team_id":"b","basketball":{"home_fouls":3}`, 1)
 	for _, status := range []string{"scheduled", "time_tbd", "complete", "closed", "delayed", "suspended", "cancelled"} {
 		games, err := parseStatpadGames([]byte(strings.Replace(details, "inprogress", status, 1)), "nba")
-		if err != nil || games[0].Live || games[0].Status != status {
+		if err != nil || games[0].Live || games[0].Status != gameStatus(status) {
 			t.Errorf("incorrect state for %s", status)
 		} else if (status == "delayed" || status == "suspended") && (games[0].Possession != "b" || *games[0].Basketball.HomeFouls != 3) {
 			t.Errorf("missing basketball details for %s", status)
