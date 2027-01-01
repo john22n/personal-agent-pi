@@ -7,10 +7,12 @@ import { chat, decision, pendingDecision, taskTool, type workspaceExtension } fr
 import { chatErrors, chatModel, completeReceipt, inputTokens, maxTurns } from './chat-provider.ts';
 import { messageLimit } from './chat-limits.ts';
 import { HttpError, uuidV4 } from './http.ts';
+import { resolvePins, type SkillCatalog, type SkillPin } from './chat-skills.ts';
 
 export type ChatRun = {
   requestId: string;
   text: string;
+  skills?: SkillPin[];
   status: 'accepted' | 'queued' | 'running' | 'completed' | 'failed' | 'waiting';
   answer?: string;
   error?: string;
@@ -23,7 +25,7 @@ export type ChatRun = {
 
 const historyLimit = 20;
 const knownErrors = new Set<string>(Object.values(chatErrors));
-type Admission = { requestId: string; createdAt: number; queued: boolean };
+type Admission = { requestId: string; createdAt: number; queued: boolean; skills?: SkillPin[] };
 
 function activity(run: ChatRun, entry: EntryRecord) {
   for (const message of entry.model ?? []) {
@@ -56,19 +58,20 @@ async function history(storage: Storage, { conversation, entries, docs }: Conver
   for (const entry of entries) {
     const text = entry.model?.[0]?.content;
     if (entry.kind === 'owner.input' && typeof text === 'string') {
-      const { requestId, createdAt, queued } = entry.data as Admission;
+      const { requestId, createdAt, queued, skills } = entry.data as Admission;
       const status = live?.run?.first !== entry.id ? 'completed' : live.generation || live.tools ? 'running' : 'accepted';
       const steps: ChatRun['steps'] = queued ? ['Accepted', 'Queued'] : ['Accepted'];
       if (status !== 'accepted') steps.push('Running');
-      runs.push({ requestId, text, createdAt, status, steps });
+      runs.push({ requestId, text, createdAt, status, steps, ...(skills?.length ? { skills } : {}) });
     } else if (runs.length) {
       activity(runs[runs.length - 1], entry);
     }
   }
   for (const item of inbox?.items ?? []) {
     if (item.mode === 'write' || typeof item.content !== 'string') continue;
-    const { requestId, createdAt } = item.entry?.data as Admission;
-    runs.push({ requestId, text: item.content, createdAt, status: 'queued', steps: ['Accepted', 'Queued'] });
+    const { requestId, createdAt, skills } = item.entry?.data as Admission;
+    runs.push({ requestId, text: item.content, createdAt, status: 'queued', steps: ['Accepted', 'Queued'],
+      ...(skills?.length ? { skills } : {}) });
   }
   const recent = runs.slice(-historyLimit);
   // Only settled failures need metadata outside the view. Never infer placement from a later scan.
@@ -105,7 +108,8 @@ async function history(storage: Storage, { conversation, entries, docs }: Conver
   return recent;
 }
 
-export async function openChat(harness: Harness, storage: Storage, enabled: boolean, extension: ReturnType<typeof workspaceExtension>) {
+export async function openChat(harness: Harness, storage: Storage, enabled: boolean,
+  extension: ReturnType<typeof workspaceExtension>, catalog?: SkillCatalog) {
   const id = (await harness.snapshot(chat, context))?.conversationId;
   const conversation = id ? await harness.conversation(id, context) : enabled ? await harness.createConversation({
     ownership: { kind: 'ownerless' },
@@ -127,38 +131,73 @@ export async function openChat(harness: Harness, storage: Storage, enabled: bool
   const watch = await conversation?.watch(context, { min: 160, max: 160 });
   let view = watch?.value;
   watch?.start(async call => { if (call.kind === 'value') view = call.value; });
+  // Check all pending pins before resume(), including inputs outside the bounded history watch.
+  let paused: string | undefined;
+  if (conversation) {
+    const live = await harness.snapshot(LiveDoc, conversation.id, context);
+    const inbox = await harness.snapshot(InboxDoc, conversation.id, context);
+    try {
+      if (live?.run) {
+        const entry = live.run.first ? (await storage.entry(conversation.id, live.run.first, context))?.entry : undefined;
+        if (entry?.kind !== 'owner.input') throw new Error('Missing Chat input');
+        resolvePins((entry.data as Admission).skills, catalog);
+      }
+      for (const item of inbox?.items ?? []) {
+        if (item.mode !== 'write') resolvePins((item.entry?.data as Admission)?.skills, catalog);
+      }
+    } catch { paused = 'Chat paused: pending skill instructions are missing or incompatible. Restore the reviewed packages before resuming.'; }
+  }
   return {
+    paused,
     close: () => watch?.stop(),
     async read() {
-      return { enabled, runs: view ? await history(storage, view) : [] };
+      return { enabled, runs: view ? await history(storage, view) : [], ...(paused ? { paused } : {}) };
     },
     async submit(input: unknown) {
       if (!enabled || !conversation) throw new HttpError(503);
-      if (!input || typeof input !== 'object' || Object.keys(input).length !== 2) throw new HttpError(400);
-      const { requestId, text, decisionId, allow } = input as Record<string, unknown>;
+      if (paused) throw new HttpError(409);
+      if (!input || typeof input !== 'object' || Array.isArray(input)) throw new HttpError(400);
+      const { requestId, text, decisionId, allow, skills: selected } = input as Record<string, unknown>;
       if (typeof decisionId === 'string' && typeof allow === 'boolean') {
+        if (Object.keys(input).length !== 2) throw new HttpError(400);
         const pending = await pendingDecision(storage, view?.docs[LiveDoc.definition.kind] as LiveState | undefined);
         if (!pending || pending.preview.id !== decisionId) throw new HttpError(409);
         const result = await harness.signal(pending.taskId, decision, pending.key, { allow }, context);
         if (result !== 'delivered') throw new HttpError(409);
         return { decisionId };
       }
+      if (Object.keys(input).some(key => !['requestId', 'text', 'skills'].includes(key))) throw new HttpError(400);
       if (typeof requestId !== 'string' || !uuidV4.test(requestId) || typeof text !== 'string' ||
           !text.trim() || text.length > messageLimit) throw new HttpError(400);
+      const skills: SkillPin[] = [];
+      if ('skills' in input) {
+        if (!Array.isArray(selected) || selected.some(name => typeof name !== 'string') ||
+            new Set(selected).size !== selected.length) throw new HttpError(400);
+        try {
+          for (const name of selected) {
+            const skill = catalog?.resolve(name);
+            if (!skill) throw new Error('Unavailable skill');
+            skills.push({ name: skill.name, version: skill.version, digest: skill.digest });
+          }
+        } catch { throw new HttpError(400); }
+      }
       await conversation.commit(async tx => {
         const prior = await tx.submissionByRequest(conversation.id, requestId);
         const inbox = await tx.doc(InboxDoc, conversation.id);
         if (prior) {
           const queued = inbox.items.find(item => item.id === prior.id);
-          const original = prior.entry ? (await tx.entry(prior.entry))?.model?.[0]?.content :
+          const entry = prior.entry ? await tx.entry(prior.entry) : undefined;
+          const original = entry ? entry.model?.[0]?.content :
             queued && queued.mode !== 'write' ? queued.content : undefined;
-          if (original !== text) throw new HttpError(409);
+          const originalData = (entry?.data ?? queued?.entry?.data) as Admission | undefined;
+          if (original !== text || JSON.stringify(originalData?.skills?.map(skill => skill.name) ?? []) !==
+              JSON.stringify(skills.map(skill => skill.name))) throw new HttpError(409);
           return;
         }
         // Keep a pending decision in the history window even when more inputs arrive.
         if (inbox.items.length >= historyLimit - 1) throw new HttpError(409);
         const queued = !!(await tx.doc(LiveDoc, conversation.id)).run;
-        const data: Admission = { requestId, createdAt: Date.now(), queued };
+        const data: Admission = { requestId, createdAt: Date.now(), queued, ...(skills.length ? { skills } : {}) };
         await conversation.admit(tx, {
           type: 'input', requestId, content: text, whenBusy: 'followUp', entry: { kind: 'owner.input', data },
         });

@@ -1,12 +1,13 @@
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
 import {
-  defineDoc, defineExtension, defineSignal, defineTool,
+  defineDoc, defineExtension, defineSignal, defineTool, GenerationTask, hook,
   type ConversationId, type Harness,
   type LiveState, type Storage, type ToolExecutionResult,
 } from '@earendil-works/pi-durable';
 import { bool, obj, str } from '@earendil-works/pi-schema';
 import { saveWorkspace, titleLimit, validTitle } from './workspace.ts';
 import { uuidV4 } from './http.ts';
+import { runSkills, type SkillCatalog } from './chat-skills.ts';
 
 export const chat = defineDoc<{ conversationId?: ConversationId }>({
   kind: 'owner.chat', version: 1, scope: 'session', initial: () => ({}),
@@ -20,17 +21,37 @@ function taskResult(outcome: 'unavailable' | 'denied' | 'conflict' | 'created'):
   return { isError: outcome !== 'created', details: outcome, output: [{ type: 'text', text: `Task ${outcome}` }] };
 }
 
-export function workspaceExtension(session: () => Harness, enabled: boolean) {
+export function workspaceExtension(session: () => Harness, enabled: boolean, catalog?: SkillCatalog) {
   return defineExtension({
     name: 'owner.workspace.v1',
+    hooks: [hook(GenerationTask, {
+      async beforeRequest({ messages }, api, ctx) {
+        let skills;
+        try { skills = await runSkills(api, ctx, catalog); }
+        // Pi reports hook throws and continues. Empty context makes our provider reject before dispatch instead.
+        catch { return { messages: [] }; }
+        if (!skills.length) return;
+        // Request-only instructions: never persist sections that Pi could retain after a render throws.
+        return { messages: [{ role: 'system', content: skills.map(skill =>
+          `# ${skill.name}\n${skill.instructions}`).join('\n\n'), timestamp: api.now() }, ...messages] };
+      },
+    })],
     tools: [defineTool({
       name: taskTool, description: 'Ask the owner to create one local Workspace task.',
       parameters: obj({ title: str({ minLength: 1, maxLength: titleLimit }) }),
       replay: 'safe', callers: ['model'],
       async execute({ title }, api, ctx) {
-        if (!enabled || !validTitle(title) || (await api.snapshot(chat, ctx))?.conversationId !== api.conversationId) {
+        if (!enabled || api.caller !== 'model' || !validTitle(title) ||
+            (await api.snapshot(chat, ctx))?.conversationId !== api.conversationId) {
           return taskResult('unavailable');
         }
+        try {
+          const skills = await runSkills({
+            conversationId: api.conversationId, snapshot: api.snapshot,
+            entry: (id, ctx) => api.commit(tx => tx.entry(id), ctx),
+          }, ctx, catalog);
+          if (skills.length && !skills.some(skill => skill.name === 'managing-work')) return taskResult('unavailable');
+        } catch { return taskResult('unavailable'); }
         // Park inside the tool: recovery and every wake recheck the same exact preview before writing.
         const { id, until } = await api.memo('approval', { id: crypto.randomUUID(), until: api.now() + 86400000 }, ctx);
         const key = JSON.stringify({ id, title });

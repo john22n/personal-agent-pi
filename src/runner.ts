@@ -14,15 +14,16 @@ import { loadSkills } from './runtime-skills.ts';
 import { chatProvider, type ChatConfig } from './chat-provider.ts';
 import { openChat } from './chat.ts';
 import { taskTool, workspaceExtension } from './chat-approval.ts';
+import type { SkillCatalog } from './chat-skills.ts';
 
 function validRequestId(value: unknown): value is string {
   return typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(value);
 }
 
-async function openSession(url: string, token: string, owner: RunnerOwnership, chatConfig?: ChatConfig) {
+async function openSession(url: string, token: string, owner: RunnerOwnership, chatConfig?: ChatConfig, skills?: SkillCatalog) {
   let harness: Harness;
   const registry = createRegistry();
-  const extension = workspaceExtension(() => harness, !!chatConfig);
+  const extension = workspaceExtension(() => harness, !!chatConfig, skills);
   registry.install(extension);
   // The approval gate lives inside this exact tool, not in a separately selectable hook.
   const owners = registry.snapshot().tools().filter(({ tool }) => tool.name === taskTool);
@@ -49,7 +50,7 @@ async function openSession(url: string, token: string, owner: RunnerOwnership, c
     extensions: [], compaction: { enabled: false },
     // Pi also uses this policy to recover interrupted synthetic checks in verification mode.
     retry: chatConfig ? { enabled: false, maxRetries: 0 } : undefined,
-    stream: { maxRetries: 0 }, afterFailedRun: 'continue', toolExecution: 'sequential',
+    stream: { maxRetries: 0 }, afterFailedRun: 'continue', toolExecution: 'sequential', followUpMode: 'one-at-a-time',
   } }, context);
   try {
     const root = await harness.root(context, {
@@ -60,8 +61,8 @@ async function openSession(url: string, token: string, owner: RunnerOwnership, c
     if ((selected !== undefined && (!Array.isArray(selected) || selected.length)) || agent.extensions.length || agent.tools.length) {
       throw new Error('Synthetic conversation must be tool-free');
     }
-    const chat = await openChat(harness, storage, !!chatConfig, extension);
-    harness.resume();
+    const chat = await openChat(harness, storage, !!chatConfig, extension, skills);
+    if (!chat.paused) harness.resume();
     return { harness, root, storage, chat };
   } catch (error) {
     await harness.close(context);
@@ -78,11 +79,15 @@ export async function startRunner(
   chatConfig?: ChatConfig,
 ) {
   const verify = createRunnerVerifier(settings, storageToken);
-  const skills = settings.mode === 'browser' && chatConfig
-    ? loadSkills(fileURLToPath(new URL('../runtime-skills', import.meta.url))) : undefined;
+  let skills: SkillCatalog | undefined;
+  if (settings.mode === 'browser' && chatConfig) {
+    try { skills = loadSkills(fileURLToPath(new URL('../runtime-skills', import.meta.url))); }
+    // Invalid or absent packages grant no activation. Pending pins pause recovery, not owner records.
+    catch { skills = undefined; }
+  }
   const owner: RunnerOwnership = {};
   const stop = new AbortController();
-  const open = () => openSession(storageUrl, storageToken, owner, settings.mode === 'browser' ? chatConfig : undefined);
+  const open = () => openSession(storageUrl, storageToken, owner, settings.mode === 'browser' ? chatConfig : undefined, skills);
   let active: Awaited<ReturnType<typeof openSession>> | undefined = await open();
   let failures = 0;
   async function supervise() {

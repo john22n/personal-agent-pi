@@ -2,13 +2,17 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { Agent, request, type OutgoingHttpHeaders } from 'node:http';
 import test, { type TestContext } from 'node:test';
-import { createRegistry, type Extension, type Registry } from '@earendil-works/pi-durable';
+import { createRegistry, Harness, type Extension, type Registry } from '@earendil-works/pi-durable';
+import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
+import { createModels } from '@earendil-works/pi-ai';
 import { exportJWK, generateKeyPair, SignJWT, type JWTPayload } from 'jose';
 import { authFromEnv } from '../src/access.ts';
 import { startRunner } from '../src/runner.ts';
 import { startStorage } from './backend.ts';
 import { stageAssets } from './assets.ts';
 import { fixture } from './chat-fixture.ts';
+import { chat as chatDoc } from '../src/chat-approval.ts';
+import { connect } from '../src/remote.ts';
 
 const browser = {
   BROWSER_ISSUER: 'https://team.cloudflareaccess.com',
@@ -30,18 +34,20 @@ function sign(overrides: JWTPayload = {}, key = keys.privateKey) {
   }).setProtectedHeader({ alg: 'RS256', kid: jwk.kid }).sign(key);
 }
 
-async function setup(t: TestContext, chatFetch?: typeof fetch) {
+async function setup(t: TestContext, chatFetch?: typeof fetch, seed?: (url: string) => Promise<void>) {
   const db = await startStorage(':memory:', storageToken);
+  let app: Awaited<ReturnType<typeof startRunner>> | undefined;
+  t.after(async () => { await app?.close(); await db.close(); });
   const send = globalThis.fetch;
   t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
     if (url === db.url + '/v1/storage') return send(url, init);
     assert.equal(String(url), browser.BROWSER_ISSUER + '/cdn-cgi/access/certs');
     return Response.json({ keys: [jwk] });
   });
+  await seed?.(db.url);
   const open = () => startRunner(db.url, storageToken, authFromEnv(browser), undefined, undefined,
     chatFetch && { apiKey: 'fixture', fetch: chatFetch });
-  let app: Awaited<ReturnType<typeof open>> | undefined = await open();
-  t.after(async () => { await app?.close(); await db.close(); });
+  app = await open();
   function device() {
     const agent = new Agent({ keepAlive: true, maxSockets: 1 });
     t.after(() => agent.destroy());
@@ -79,6 +85,115 @@ async function ownerClient(device: Awaited<ReturnType<typeof setup>>, path: '/wo
 
 const workspaceClient = (device: Awaited<ReturnType<typeof setup>>) => ownerClient(device, '/workspace');
 const chatClient = (device: Awaited<ReturnType<typeof setup>>) => ownerClient(device, '/chat');
+
+test('Chat pins ordered skills per message, deduplicates selection, and never carries instructions into later runs', async t => {
+  const payloads: string[] = [];
+  const first = Promise.withResolvers<Response>();
+  const device = await setup(t, async (_url, init) => {
+    payloads.push(String(init?.body));
+    return payloads.length === 1 ? first.promise : fixture('Finished');
+  });
+  const chat = await chatClient(device);
+  const input = { requestId: crypto.randomUUID(), text: 'Hello', skills: ['reviewing-status', 'managing-work'] };
+  const memory = await ownerClient(device, '/memory');
+  await memory({ commandId: crypto.randomUUID(), action: 'add', id: crypto.randomUUID(), revision: 0, text: 'PRIVATE-MEMORY-SENTINEL' });
+  for (const skills of [['unknown'], ['managing-schedules'], ['managing-work', 'managing-work'], 'managing-work', [1]]) {
+    await chat({ ...input, skills }, 400);
+  }
+  await chat(input);
+  await chat(input);
+  await chat({ ...input, skills: [...input.skills].reverse() }, 409);
+  await chat({ ...input, skills: [] }, 409);
+  await chat({ requestId: crypto.randomUUID(), text: 'No skills' });
+  const queued = { requestId: crypto.randomUUID(), text: 'Memory workflow', skills: ['managing-memory'] };
+  await chat(queued);
+  await chat(queued);
+  await chat({ ...queued, skills: [] }, 409);
+  await t.waitFor(async () => assert.equal((await chat()).runs[1].status, 'queued'));
+  const pins = (await chat()).runs[0].skills;
+  assert.equal((await chat()).runs[2].skills[0].name, 'managing-memory');
+  assert.deepEqual(pins.map((pin: { name: string }) => pin.name), input.skills);
+  assert.ok(pins.every((pin: { version: string; digest: string }) => pin.version === '1.0.0' && /^[a-f0-9]{64}$/.test(pin.digest)));
+  first.resolve(fixture('Finished'));
+  await t.waitFor(async () => assert.equal((await chat()).runs[2].status, 'completed'));
+  assert.match(payloads[0], /reviewing-status/);
+  assert.match(payloads[0], /managing-work/);
+  assert.doesNotMatch(payloads[1], /reviewing-status|managing-work/);
+  assert.match(payloads[2], /managing-memory/);
+  assert.doesNotMatch(payloads[2], /reviewing-status|managing-work/);
+  assert.doesNotMatch(payloads.join('\n'), /PRIVATE-MEMORY-SENTINEL/);
+  await device.restart();
+  await chat(input);
+  assert.deepEqual((await chat()).runs[0].skills, pins);
+  assert.equal(payloads.length, 3);
+});
+
+test('Selected skills restrict task tools without granting writes or changing the approval gate', async t => {
+  let requests = 0;
+  const device = await setup(t, async () => fixture(++requests % 2 ? { title: 'Approved task' } : 'Finished'));
+  const chat = await chatClient(device);
+  const workspace = await workspaceClient(device);
+  for (const skills of [['reviewing-status'], ['managing-memory'], ['reviewing-status', 'managing-memory']]) {
+    await chat({ requestId: crypto.randomUUID(), text: 'Create task', skills });
+    await t.waitFor(async () => assert.equal((await chat()).runs.at(-1).status, 'completed'));
+    assert.ok((await chat()).runs.at(-1).steps.includes('Tool failed'));
+    assert.deepEqual((await workspace()).tasks, []);
+  }
+  await chat({ requestId: crypto.randomUUID(), text: 'Create task', skills: ['managing-memory', 'managing-work'] });
+  await t.waitFor(async () => assert.equal((await chat()).runs.at(-1).status, 'waiting'));
+  const { decision, skills } = (await chat()).runs.at(-1);
+  await device.restart();
+  assert.deepEqual((await chat()).runs.at(-1).skills, skills);
+  assert.deepEqual((await workspace()).tasks, []);
+  await chat({ decisionId: decision.id, allow: true });
+  await t.waitFor(async () => assert.equal((await chat()).runs.at(-1).status, 'completed'));
+  assert.equal((await workspace()).tasks[0].title, 'Approved task');
+});
+
+test('Incompatible pending pins pause Chat before runner resume while Workspace stays usable', async t => {
+  let requests = 0;
+  const device = await setup(t, async () => { requests++; return fixture('Must not dispatch'); }, async url => {
+    const harness = await Harness.open(await connect(url, storageToken, {}), { models: createModels(), registry: createRegistry() }, context);
+    try {
+      const conversation = await harness.createConversation({
+        ownership: { kind: 'ownerless' }, agent: { extensions: [{ name: 'owner.workspace.v1' }] },
+        async init(tx, id) { (await tx.doc(chatDoc)).conversationId = id; },
+      }, context);
+      for (const skills of [undefined, [{ name: 'managing-work', version: '0.0.0', digest: '0'.repeat(64) }]]) {
+        const requestId = crypto.randomUUID();
+        await conversation.submit({ type: 'input', requestId, content: 'Pending input', whenBusy: 'followUp',
+          entry: { kind: 'owner.input', data: { requestId, createdAt: Date.now(), queued: !!skills, ...(skills ? { skills } : {}) } },
+        }, context);
+      }
+    } finally { await harness.close(context); }
+  });
+  const chat = await chatClient(device);
+  const workspace = await workspaceClient(device);
+  assert.match((await chat()).paused, /missing or incompatible/);
+  await chat({ requestId: crypto.randomUUID(), text: 'Another input' }, 409);
+  await workspace({ kind: 'task', record: { ...task, id: crypto.randomUUID(), title: 'Available while paused' } });
+  await device.restart();
+  assert.match((await chat()).paused, /missing or incompatible/);
+  assert.equal((await workspace()).tasks[0].title, 'Available while paused');
+  assert.equal((await chat()).runs[1].status, 'queued');
+  assert.equal(requests, 0);
+});
+
+test('A rejected reviewed package disables the catalog without taking Workspace offline', async t => {
+  const device = await setup(t, async () => fixture('Ordinary Chat'), async () => {
+    const decoder = t.mock.method(TextDecoder.prototype, 'decode', () => {
+      decoder.mock.restore();
+      throw new Error('Invalid reviewed package fixture');
+    });
+  });
+  const workspace = await workspaceClient(device);
+  await workspace({ kind: 'task', record: { ...task, id: crypto.randomUUID(), title: 'Still usable' } });
+  assert.equal((await workspace()).tasks[0].title, 'Still usable');
+  const chat = await chatClient(device);
+  await chat({ requestId: crypto.randomUUID(), text: 'Hello', skills: ['managing-work'] }, 400);
+  await chat({ requestId: crypto.randomUUID(), text: 'Hello' });
+  await t.waitFor(async () => assert.equal((await chat()).runs[0].answer, 'Ordinary Chat'));
+});
 
 const task = { id: crypto.randomUUID(), revision: 0, title: 'Plan', projectId: null, due: '', status: 'open' };
 const project = {
