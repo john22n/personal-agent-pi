@@ -94,7 +94,7 @@ test('Chat pins ordered skills per message, deduplicates selection, and never ca
   const input = { requestId: crypto.randomUUID(), text: 'Hello', skills: ['reviewing-status', 'managing-work'] };
   const memory = await ownerClient(device, '/memory');
   await memory({ commandId: crypto.randomUUID(), action: 'add', id: crypto.randomUUID(), revision: 0, text: 'PRIVATE-MEMORY-SENTINEL' });
-  for (const skills of [['unknown'], ['managing-schedules'], ['managing-work', 'managing-work'], 'managing-work', [1]]) {
+  for (const skills of [['unknown'], ['managing-work', 'managing-work'], 'managing-work', [1]]) {
     await chat({ ...input, skills }, 400);
   }
   await chat(input);
@@ -110,7 +110,8 @@ test('Chat pins ordered skills per message, deduplicates selection, and never ca
   const pins = (await chat()).runs[0].skills;
   assert.equal((await chat()).runs[2].skills[0].name, 'managing-memory');
   assert.deepEqual(pins.map((pin: { name: string }) => pin.name), input.skills);
-  assert.ok(pins.every((pin: { version: string; digest: string }) => pin.version === '1.0.0' && /^[a-f0-9]{64}$/.test(pin.digest)));
+  assert.deepEqual(pins.map((pin: { version: string }) => pin.version), ['1.1.0', '1.0.0']);
+  assert.ok(pins.every((pin: { digest: string }) => /^[a-f0-9]{64}$/.test(pin.digest)));
   first.resolve(fixture('Finished'));
   await t.waitFor(async () => assert.equal((await chat()).runs[2].status, 'completed'));
   assert.match(payloads[0], /reviewing-status/);
@@ -130,7 +131,7 @@ test('Selected skills restrict task tools without granting writes or changing th
   const device = await setup(t, async () => fixture(++requests % 2 ? { title: 'Approved task' } : 'Finished'));
   const chat = await chatClient(device);
   const workspace = await workspaceClient(device);
-  for (const skills of [['reviewing-status'], ['managing-memory'], ['reviewing-status', 'managing-memory']]) {
+  for (const skills of [['reviewing-status'], ['managing-memory'], ['managing-schedules'], ['reviewing-status', 'managing-memory']]) {
     await chat({ requestId: crypto.randomUUID(), text: 'Create task', skills });
     await t.waitFor(async () => assert.equal((await chat()).runs.at(-1).status, 'completed'));
     assert.ok((await chat()).runs.at(-1).steps.includes('Tool failed'));
@@ -458,6 +459,7 @@ test('Chat refuses to reopen a pending call with a missing or conflicting gate',
   const dispatch = t.mock.fn(async () => ({}));
   for (const mode of ['missing', 'conflict']) {
     const mock = t.mock.method(prototype, 'install', function (this: Registry, extension: Extension) {
+      if (extension.name !== 'owner.workspace.v1') return install.call(this, extension);
       if (mode === 'missing') return;
       install.call(this, extension);
       install.call(this, { name: 'conflict', tools: [{ ...extension.tools![0], execute: dispatch }] });
@@ -538,7 +540,8 @@ test('Only the signed owner can list available skill metadata without inference'
   const response = await send('/skills', owner);
   assert.equal(response.status, 200);
   const catalog = JSON.parse(response.text);
-  assert.deepEqual(catalog.map((item: { name: string }) => item.name).sort(), ['managing-memory', 'managing-work', 'reviewing-status']);
+  assert.deepEqual(catalog.map((item: { name: string }) => item.name).sort(),
+    ['managing-memory', 'managing-schedules', 'managing-work', 'reviewing-status']);
   for (const item of catalog) {
     assert.deepEqual(Object.keys(item).sort(), ['description', 'digest', 'name', 'version']);
     assert.match(item.digest, /^[a-f0-9]{64}$/);

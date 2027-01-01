@@ -1,10 +1,13 @@
-import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
+import { BACKGROUND_CONTEXT as context, type Context } from '@earendil-works/chord/context';
 import {
   defineDoc, defineExtension, defineSignal, defineTool, GenerationTask, hook,
   type ConversationId, type Harness,
-  type LiveState, type Storage, type ToolExecutionResult,
+  type LiveState, type Storage, type ToolExecutionApi, type ToolExecutionResult,
 } from '@earendil-works/pi-durable';
-import { bool, obj, str } from '@earendil-works/pi-schema';
+import { bool, compile, lit, obj, oneOf, opt, str } from '@earendil-works/pi-schema';
+import { readSchedules, saveSchedule } from './schedules.ts';
+import { resolveTime } from './schedule-time.ts';
+import type { Rule } from './schedule-types.ts';
 import { saveWorkspace, titleLimit, validTitle } from './workspace.ts';
 import { uuidV4 } from './http.ts';
 import { runSkills, type SkillCatalog } from './chat-skills.ts';
@@ -15,13 +18,44 @@ export const chat = defineDoc<{ conversationId?: ConversationId }>({
 });
 
 export const taskTool = 'workspace_create_task';
-export const decision = defineSignal({ name: 'owner.create_task', version: 1, schema: obj({ allow: bool() }) });
+export const scheduleTool = 'schedules_propose';
+export const statusTool = 'schedules_status';
+export type Preview = { id: string; title: string; schedule?: Rule; next?: number };
+const proposal = {
+  title: str({ minLength: 1, maxLength: titleLimit }), kind: oneOf(['reminder', 'brief']),
+  date: str({ pattern: '^\\d{4}-\\d{2}-\\d{2}$' }), time: str({ pattern: '^\\d{2}:\\d{2}$' }),
+  zone: str({ minLength: 1, maxLength: 100 }), daily: bool(),
+};
+const preference = str({ maxLength: 80 });
+const scheduleSchema = obj({ ...proposal, id: str(), revision: lit(0),
+  preferences: opt(obj({ city: preference, nba: preference, nfl: preference })),
+});
+const validRule = compile(scheduleSchema).check;
+export const decision = defineSignal({ name: 'owner.create_task', version: 1,
+  schema: obj({ allow: bool(), schedule: opt(scheduleSchema) }) });
+
+export function approvedRule(value: unknown, id: string) {
+  if (!validRule(value) || value.id !== id || !validTitle(value.title) ||
+      (value.kind === 'brief' ? !value.daily : value.preferences !== undefined) ||
+      !Number.isFinite(resolveTime(value.date, value.time, value.zone))) return;
+  return value;
+}
 
 function taskResult(outcome: 'unavailable' | 'denied' | 'conflict' | 'created'): ToolExecutionResult {
   return { isError: outcome !== 'created', details: outcome, output: [{ type: 'text', text: `Task ${outcome}` }] };
 }
 
 export function workspaceExtension(session: () => Harness, enabled: boolean, catalog?: SkillCatalog) {
+  async function permitted(api: ToolExecutionApi, ctx: Context, name: string) {
+    if (!enabled || api.caller !== 'model' || (await api.snapshot(chat, ctx))?.conversationId !== api.conversationId) return false;
+    try {
+      const skills = await runSkills({
+        conversationId: api.conversationId, snapshot: api.snapshot,
+        entry: (id, ctx) => api.commit(tx => tx.entry(id), ctx),
+      }, ctx, catalog);
+      return (name === 'managing-work' && !skills.length) || skills.some(skill => skill.name === name);
+    } catch { return false; }
+  }
   return defineExtension({
     name: 'owner.workspace.v1',
     hooks: [hook(GenerationTask, {
@@ -41,37 +75,69 @@ export function workspaceExtension(session: () => Harness, enabled: boolean, cat
       parameters: obj({ title: str({ minLength: 1, maxLength: titleLimit }) }),
       replay: 'safe', callers: ['model'],
       async execute({ title }, api, ctx) {
-        if (!enabled || api.caller !== 'model' || !validTitle(title) ||
-            (await api.snapshot(chat, ctx))?.conversationId !== api.conversationId) {
-          return taskResult('unavailable');
-        }
-        try {
-          const skills = await runSkills({
-            conversationId: api.conversationId, snapshot: api.snapshot,
-            entry: (id, ctx) => api.commit(tx => tx.entry(id), ctx),
-          }, ctx, catalog);
-          if (skills.length && !skills.some(skill => skill.name === 'managing-work')) return taskResult('unavailable');
-        } catch { return taskResult('unavailable'); }
+        if (!validTitle(title) || !await permitted(api, ctx, 'managing-work')) return taskResult('unavailable');
         // Park inside the tool: recovery and every wake recheck the same exact preview before writing.
         const { id, until } = await api.memo('approval', { id: crypto.randomUUID(), until: api.now() + 86400000 }, ctx);
         const key = JSON.stringify({ id, title });
         const answer = await api.readSignal(decision, key, ctx);
         if (api.now() >= until) return taskResult('denied');
         if (!answer) return { kind: 'sleep', until, signals: [decision.key(key)] };
-        if (answer.kind !== 'value' || !answer.value.allow) return taskResult('denied');
+        if (answer.kind !== 'value' || !answer.value.allow || answer.value.schedule) return taskResult('denied');
         const result = await saveWorkspace(session(), {
           commandId: id, kind: 'task', record: { id, title, revision: 0, projectId: null, due: '', status: 'open' },
         });
         return taskResult(result instanceof Response ? 'conflict' : 'created');
+      },
+    }), defineTool({
+      name: scheduleTool, parameters: obj(proposal), replay: 'safe', callers: ['model'],
+      description: 'With the Schedules skill, propose a new in-app reminder or daily brief for owner approval. Use YYYY-MM-DD, HH:mm and an IANA zone.',
+      async execute({ title, kind, date, time, zone, daily }, api, ctx) {
+        const failure = (details: string): ToolExecutionResult => ({ isError: true, details,
+          output: [{ type: 'text', text: `Schedule ${details}` }] });
+        if (!await permitted(api, ctx, 'managing-schedules')) return failure('unavailable');
+        const { id, until } = await api.memo('approval', { id: crypto.randomUUID(), until: api.now() + 86400000 }, ctx);
+        const schedule = approvedRule({ id, revision: 0, title, kind, date, time, zone, daily }, id);
+        if (!schedule) return failure('invalid');
+        const next = resolveTime(date, time, zone);
+        const key = JSON.stringify({ id, title, schedule, next });
+        const answer = await api.readSignal(decision, key, ctx);
+        if (api.now() >= until) return failure('denied');
+        if (!answer) return { kind: 'sleep', until, signals: [decision.key(key)] };
+        if (answer.kind !== 'value' || !answer.value.allow) return failure('denied');
+        const record = approvedRule(answer.value.schedule ?? schedule, id);
+        if (!record) return failure('invalid');
+        const saved = await saveSchedule(session(), { commandId: id, record });
+        if (saved instanceof Response) return failure('rejected');
+        const summary = { title: saved.title, kind: saved.kind, date: saved.date, time: saved.time,
+          zone: saved.zone, daily: saved.daily, next: saved.next };
+        return { details: 'saved', output: [{ type: 'text', text: `Schedule saved: ${JSON.stringify(summary)}` }] };
+      },
+    }), defineTool({
+      name: statusTool, parameters: obj({}), replay: 'safe', callers: ['model'],
+      description: 'With the Status skill, read in-app reminder and brief timing, cancellations and delivery attempts. Times are Unix milliseconds.',
+      async execute(_args, api, ctx) {
+        if (!await permitted(api, ctx, 'reviewing-status')) {
+          return { isError: true, output: [{ type: 'text', text: 'Schedule status unavailable' }] };
+        }
+        const { records, deliveries } = await readSchedules(session());
+        const summary = {
+          limited: records.length > 10 || deliveries.length > 10,
+          schedules: records.slice(-10).map(({ id, title, kind, daily, zone, next, cancelled }) =>
+            ({ id, title, kind, daily, zone, next, cancelled })),
+          deliveries: deliveries.toSorted((a, b) => b.due - a.due).slice(0, 10).map(({
+            scheduleId, title, due, status, deliveredAt, late, missed, attempts, retryAt,
+          }) => ({ scheduleId, title, due, status, deliveredAt, late, missed, attempts, retryAt })),
+        };
+        return { output: [{ type: 'text', text: JSON.stringify(summary) }] };
       },
     })],
   });
 }
 
 export async function pendingDecision(storage: Storage, live?: LiveState) {
-  const taskId = live?.tools?.find(slot => slot.name === taskTool && slot.status === 'sleeping')?.taskId;
-  if (!taskId) return;
-  const task = await storage.task(taskId, context);
+  const slot = live?.tools?.find(slot => (slot.name === taskTool || slot.name === scheduleTool) && slot.status === 'sleeping');
+  if (!slot?.taskId) return;
+  const task = await storage.task(slot.taskId, context);
   if (task?.state.status !== 'sleeping' || task.abortRequested) return;
   const key = task.state.signals?.find(signal => signal.signal === decision.name)?.key;
   if (!key || !task.state.until || task.state.until <= Date.now()) return;
@@ -79,6 +145,14 @@ export async function pendingDecision(storage: Storage, live?: LiveState) {
   try { preview = JSON.parse(key); } catch { return; }
   if (!preview || typeof preview !== 'object' || !('id' in preview) || !('title' in preview)) return;
   const { id, title } = preview;
-  if (typeof id !== 'string' || !uuidV4.test(id) || !validTitle(title) || JSON.stringify({ id, title }) !== key) return;
-  return { taskId: task.id, key, preview: { id, title } };
+  if (typeof id !== 'string' || !uuidV4.test(id) || !validTitle(title)) return;
+  const checked: Preview = { id, title };
+  if (slot.name === scheduleTool) {
+    const rule = approvedRule('schedule' in preview && preview.schedule, id);
+    if (!rule || rule.title !== title) return;
+    checked.schedule = rule;
+    checked.next = resolveTime(rule.date, rule.time, rule.zone);
+  }
+  if (JSON.stringify(checked) !== key) return;
+  return { taskId: task.id, key, preview: checked };
 }

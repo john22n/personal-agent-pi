@@ -70,7 +70,7 @@ export function loadSkills(root: string) {
       digest: createHash('sha256').update(bytes).digest('hex'),
       instructions,
     };
-    if (name !== 'managing-schedules') skills.set(name, skill);
+    skills.set(name, skill);
   }
   return {
     list(): SkillMetadata[] {

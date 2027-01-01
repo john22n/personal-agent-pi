@@ -26,7 +26,7 @@ function fixture(t: TestContext) {
 test('loads a deterministic metadata-only catalog and resolves available instruction snapshots', (t) => {
   const root = fixture(t);
   const skills = loadSkills(root);
-  assert.deepEqual(skills.list().map((skill) => skill.name), names.slice(0, 3));
+  assert.deepEqual(skills.list().map((skill) => skill.name), names);
   const metadata = {
     name: names[0],
     description: 'Describes a synthetic workflow when testing.',
@@ -35,7 +35,7 @@ test('loads a deterministic metadata-only catalog and resolves available instruc
   };
   assert.deepEqual(skills.list()[0], metadata);
   assert.deepEqual(skills.resolve(names[0]), { ...metadata, instructions: body });
-  assert.throws(() => skills.resolve('managing-schedules'));
+  assert.equal(skills.resolve('managing-schedules').instructions, body);
   for (const name of ['../managing-work', '/managing-work', 'MANAGING-WORK', 'unknown', 'toString']) {
     assert.throws(() => skills.resolve(name));
   }
