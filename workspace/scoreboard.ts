@@ -13,7 +13,7 @@ type Team = Record<`${Side}_team_id`, string> & Record<`${Side}_score`, number |
 export type Game = Team & {
   id: string; league: League; live: boolean; status: keyof typeof labels; scheduled_at: string | null; updated_at: string;
   scheduleOrder: number;
-  period?: number; clock_seconds?: number; possession_team_id?: string;
+  period?: number; clock_seconds?: number; possession_team_id?: string; situationAt?: string;
   period_scores?: { team_id: string; period: number; points: number }[];
   football?: Timeouts & { down: number | null; yards_to_go: number | null; yardline: number | null };
   basketball?: Timeouts & { home_fouls: number | null; away_fouls: number | null };

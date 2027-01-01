@@ -57,13 +57,17 @@ func (b *board) read(l *leagueCache) snapshot {
 	now := b.now().UTC()
 	if !now.Before(l.next) {
 		l.next = now.Add(30 * time.Second)
-		date := now.In(b.zone).Format(time.DateOnly)
-		if b.refresh(l, date, now) == nil {
+		local := now.In(b.zone)
+		day := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, b.zone)
+		if b.refresh(l, day, now) == nil {
 			checked := b.now().UTC()
 			l.CheckedAt = &checked
 			l.State = "ok"
+			if midnight := day.AddDate(0, 0, 1); midnight.Before(l.next) {
+				l.next = midnight
+			}
 		} else if l.CheckedAt == nil {
-			l.Date = date
+			l.Date = day.Format(time.DateOnly)
 			l.State = "unavailable"
 		} else {
 			l.State = "stale"
@@ -84,7 +88,12 @@ func (b *board) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	leagues := map[string]snapshot{"nba": <-nba, "nfl": nfl}
 	now := b.now()
 	games := []game{}
-	for _, l := range leagues {
+	for name, l := range leagues {
+		// A request can itself span midnight.
+		if l.State == "ok" && l.Date != now.In(b.zone).Format(time.DateOnly) {
+			l.State = "stale"
+			leagues[name] = l
+		}
 		for _, g := range l.Games {
 			age := now.Sub(g.Updated)
 			g.Live = g.Live && l.State == "ok" && age >= 0 && age < liveWindow

@@ -18,7 +18,7 @@ storage or model credentials. Leave the socket unset on the runner and stop
 the service to disable. The current container image does not launch the service.
 
 `SCORES_TIMEZONE` is an IANA zone (default UTC). `SCORES_FAVORITES` is a
-comma-separated list of provider team IDs. Only the date, zone, league,
+comma-separated list of provider team IDs. Only the schedule range, league,
 conditional validator and provider authentication go upstream. Favorites stay
 local. No automatic fallback or background polling runs.
 
@@ -34,7 +34,9 @@ When storage is blocked, preferences apply in memory only.
 ## Response contract
 
 `source`, `timezone`, `leagues.nba`, `leagues.nfl` and one ordered `games` array
-cover the selected local schedule day. Filter by `league` without reordering.
+cover the selected local schedule day. A single range request per league also
+includes the previous day so games in progress, at halftime, delayed, suspended
+or reported as ending today survive midnight. Filter by `league` without reordering.
 Favorites precede other teams; within each group live games come first, then
 start time (unknown last), league and game ID. `scheduleOrder` preserves that
 last tie-break sequence across local preference changes. Times are RFC 3339 instants.
@@ -43,6 +45,8 @@ Missing scores are null. `complete` and `closed` mean final. Keep delayed,
 suspended and postponed labels distinct. Only show Live when `live` is true,
 the league is `ok` and the game update is younger than `liveWindowMs` (90 seconds).
 Live clock and possession come from the same snapshot as the score.
+Non-live situations carry a separate `situationAt` timestamp. Omit them if
+either reported score conflicts with the game's score.
 
 Each league reports the schedule `date`, the latest game update `sourceAt`
 (null for an empty board), and last successful validation `checkedAt`. An

@@ -64,6 +64,7 @@ type game struct {
 	Status        gameStatus    `json:"status"`
 	Start         *time.Time    `json:"scheduled_at"`
 	Updated       time.Time     `json:"updated_at"`
+	SituationAt   *time.Time    `json:"situationAt,omitempty"`
 	situation
 	HomeFavorite bool `json:"home_favorite"`
 	AwayFavorite bool `json:"away_favorite"`
@@ -83,12 +84,13 @@ var invalid = errors.New("invalid scoreboard")
 
 func negative(n *int) bool { return n != nil && *n < 0 }
 
-func parseStatpadGames(data []byte, league string) ([]game, error) {
+func parseStatpadGames(data []byte, league string, day time.Time) ([]game, error) {
 	var page struct {
 		Games []struct {
 			game
-			Started bool   `json:"started"`
-			Phase   string `json:"phase"`
+			Started bool       `json:"started"`
+			Phase   string     `json:"phase"`
+			Ended   *time.Time `json:"ended_at"`
 		} `json:"data"`
 		Teams  []team          `json:"teams"`
 		States []liveState     `json:"live_states"`
@@ -140,24 +142,36 @@ func parseStatpadGames(data []byte, league string) ([]game, error) {
 		}
 		g.Live, g.Favorite = false, false
 		g.situation = situation{}
+		g.SituationAt = nil
+		if g.Start == nil {
+			return nil, invalid
+		}
+		previous := g.Start.Before(day)
 		switch g.Status {
 		case "scheduled", "created", "time_tbd":
 			g.HomeScore, g.AwayScore = nil, nil
 			if g.Status == "time_tbd" {
+				// Statpad encodes TBD dates at US Eastern midnight, regardless of the display zone.
+				previous = g.Start.UTC().Format(time.DateOnly) != day.Format(time.DateOnly)
 				g.Start = nil
 			}
 		case "inprogress", "halftime":
 			if s, ok := states[g.ID]; ok && !s.Updated.Before(g.Updated) {
 				g.HomeScore, g.AwayScore, g.Updated = s.Home, s.Away, s.Updated
-				g.situation = s.situation
+				g.situation, g.SituationAt = s.situation, &s.Updated
 			}
 			g.Live = row.Started && row.Phase == "live" && g.HomeScore != nil && g.AwayScore != nil
 		case "complete", "closed", "delayed", "suspended", "postponed", "cancelled":
-			g.situation = states[g.ID].situation
+			if s, ok := states[g.ID]; ok && (g.HomeScore == nil || *g.HomeScore == *s.Home) && (g.AwayScore == nil || *g.AwayScore == *s.Away) {
+				g.situation, g.SituationAt = s.situation, &s.Updated
+			}
 		default:
 			return nil, invalid
 		}
 		delete(states, g.ID)
+		if previous && g.Status != "inprogress" && g.Status != "halftime" && g.Status != "delayed" && g.Status != "suspended" && (row.Ended == nil || row.Ended.Before(day)) {
+			continue
+		}
 		games = append(games, g)
 	}
 	if len(states) > 0 {
@@ -170,8 +184,9 @@ func parseStatpadGames(data []byte, league string) ([]game, error) {
 	return games, nil
 }
 
-func (b *board) refresh(l *leagueCache, date string, now time.Time) error {
-	q := url.Values{"date": {date}, "tz": {b.zone.String()}}
+func (b *board) refresh(l *leagueCache, day, now time.Time) error {
+	date := day.Format(time.DateOnly)
+	q := url.Values{"from": {day.AddDate(0, 0, -1).UTC().Format(time.RFC3339)}, "to": {day.AddDate(0, 0, 1).UTC().Format(time.RFC3339)}}
 	req, err := http.NewRequest("GET", "https://api.statpad.dev/v1/"+l.league+"/games?"+q.Encode(), nil)
 	if err != nil {
 		return err
@@ -208,7 +223,7 @@ func (b *board) refresh(l *leagueCache, date string, now time.Time) error {
 	if res.StatusCode != 200 {
 		return invalid
 	}
-	games, err := parseStatpadGames(data, l.league)
+	games, err := parseStatpadGames(data, l.league, day)
 	if err != nil {
 		return err
 	}

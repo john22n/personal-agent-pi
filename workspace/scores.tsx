@@ -79,11 +79,18 @@ function quarter(period: number) {
   return period <= 4 ? `Q${period}` : period === 5 ? 'OT' : `${period - 4}OT`;
 }
 
-function Matchup({ game, start }: { game: Game; start: string }) {
+function gameClock(game: Game) {
+  const clock = game.clock_seconds;
+  return [game.period && quarter(game.period),
+    clock != null && `${Math.floor(clock/60)}:${String(clock%60).padStart(2,'0')}`].filter(Boolean).join(' · ');
+}
+
+function Matchup({ game, start, reported }: { game: Game; start: string; reported: string }) {
   const possession = sides.find(side => game[`${side}_team_id`] === game.possession_team_id);
   const football = game.football;
   const periods = [...new Set(game.period_scores?.map(p => p.period))].sort((a,b) => a-b);
   const notes = [start && `${game.league === 'nba' ? 'Tipoff' : 'Kickoff'} ${start}`,
+    !game.live && reported && `Last reported ${reported}`, !game.live && gameClock(game),
     possession && `Possession: ${teamLabel(game, possession)}`,
     football?.down != null && `Down ${football.down}`, football?.yards_to_go != null && `${football.yards_to_go} yards to go`,
     football?.yardline != null && `Yard line ${football.yardline}`,
@@ -153,9 +160,7 @@ export function Scores(props: Props) {
       {l === 'all' ? 'All' : l.toUpperCase()}</button>)}
   </div>;
   function status(g: typeof current) {
-    const clock = g.clock_seconds;
-    const live = [g.label, g.period && quarter(g.period),
-      clock != null && `${Math.floor(clock/60)}:${String(clock%60).padStart(2,'0')}`].filter(Boolean).join(' · ');
+    const live = [g.label, gameClock(g)].filter(Boolean).join(' · ');
     return <span className="score-state"><b>{g.league.toUpperCase()}</b>
       <span className={g.live ? 'on-air' : g.stale ? 'score-warning' : ''}>
         {g.stale ? [g.label, 'Stale'].filter(Boolean).join(' · ') : g.live ? live : g.label}</span></span>;
@@ -223,7 +228,7 @@ export function Scores(props: Props) {
               setStars(next); savePreference('score-stars', JSON.stringify(next));
             }}><Star/></button>{name}<b>{g[`${side}_score`]}</b></div>;
           })}
-          <Matchup game={g} start={time(g.scheduled_at)}/>
+          <Matchup game={g} start={time(g.scheduled_at)} reported={time(g.situationAt)}/>
         </article>)}
       </Dialog.Content></Dialog.Portal>
     </Dialog.Root>}
