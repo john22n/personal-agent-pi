@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
-import { Activity, ArrowLeft, ArrowUp, Check, ChevronRight, ListPlus, MessageCircle } from 'lucide-react';
+import { Activity, ArrowLeft, ArrowUp, Bookmark, Check, ChevronDown, ChevronRight, Layers, ListPlus, MessageCircle, X } from 'lucide-react';
 import type { ChatRun } from '../src/chat.ts';
 import { messageLimit } from '../src/chat-limits.ts';
 import './chat.css';
 
-type Snapshot = { enabled: boolean; runs: ChatRun[] };
-type Input = { requestId: string; text: string };
-type Pending = { kind: 'restored'; requestId: string } | { kind: 'message'; input: Input };
+type Snapshot = { enabled: boolean; runs: ChatRun[]; paused?: string };
+type Input = { requestId: string; text: string; skills: string[] };
+type Pending = { kind: 'restored'; requestId: string; skills: string[] } | { kind: 'message'; input: Input };
 type Decision = { decisionId: string; allow: boolean };
 const pendingKey = 'pi.pendingRequest';
 const label = { accepted: 'Accepted', queued: 'Queued', running: 'Running', waiting: 'Review needed', completed: 'Completed', failed: 'Failed' };
@@ -19,10 +19,11 @@ type ChatProps = {
 function useChatDelivery({ visible, refreshId, denied }: Omit<ChatProps, 'activity'>) {
   const [data, setData] = useState<Snapshot>();
   const [draft, setDraft] = useState('');
-  // Keep only the retry identity across reloads. Message text stays in memory.
+  const [selection, setSelection] = useState<string[]>([]);
+  // Older tabs stored only the UUID. Message text stays in memory.
   const [pending, setPending] = useState<Pending | undefined>(() => {
-    const requestId = sessionStorage.getItem(pendingKey);
-    return requestId ? { kind: 'restored', requestId } : undefined;
+    const [requestId, ...skills] = (sessionStorage.getItem(pendingKey) ?? '').split(',');
+    return requestId ? { kind: 'restored', requestId, skills } : undefined;
   });
   const message = pending?.kind === 'message' ? pending.input : undefined;
   const pendingId = pending?.kind === 'restored' ? pending.requestId : message?.requestId;
@@ -79,15 +80,16 @@ function useChatDelivery({ visible, refreshId, denied }: Omit<ChatProps, 'activi
     try {
       if ('text' in command) {
         setPending({ kind: 'message', input: command });
-        sessionStorage.setItem(pendingKey, command.requestId);
+        sessionStorage.setItem(pendingKey, [command.requestId, ...command.skills].join(','));
+        setSelection([]);
       }
       const response = await fetch('/api/chat', { method: 'POST', redirect: 'manual',
         headers: { 'content-type': 'application/json' }, body: JSON.stringify(command), signal: AbortSignal.timeout(15000) });
       if (denied(response)) return;
       if ([400, 409, 413].includes(response.status)) {
         if ('text' in command) {
-          if (pendingId === command.requestId) setPending({ kind: 'restored', requestId: command.requestId });
-          else clearPending();
+          if (pendingId === command.requestId) setPending({ kind: 'restored', requestId: command.requestId, skills: command.skills });
+          else { clearPending(); setSelection(command.skills); }
           setDraft(command.text);
         }
         setNotice(response.status === 409 ? 'This request changed. Check the latest activity.'
@@ -102,19 +104,69 @@ function useChatDelivery({ visible, refreshId, denied }: Omit<ChatProps, 'activi
   }
 
   return { data, draft, setDraft, pending, message, pendingId, sending, offline, notice, delivered,
-    clearPending, submit, reconnect: () => setRevision(n => n + 1) };
+    selection, setSelection, clearPending, submit, reconnect: () => setRevision(n => n + 1) };
 }
+
+const guides = new Map([
+  ['managing-work', { short: 'Work', icon: ListPlus, hint: 'Propose a task for your approval.' }],
+  ['managing-memory', { short: 'Memory', icon: Bookmark, hint: 'Learn how to save or forget a preference.' }],
+  ['reviewing-status', { short: 'Status', icon: Activity, hint: 'Check what finished or needs a decision.' }],
+]);
+const title = (name: string) => name.charAt(0).toUpperCase() + name.slice(1).replaceAll('-', ' ');
 
 export function Chat(props: ChatProps) {
   const { visible, activity } = props;
   const { data, draft, setDraft, pending, message, pendingId, sending, offline, notice, delivered,
-    clearPending, submit, reconnect } = useChatDelivery(props);
+    selection, setSelection, clearPending, submit, reconnect } = useChatDelivery(props);
+  const [catalog, setCatalog] = useState<{ name: string; description: string }[] | null>();
+  const [search, setSearch] = useState<string>();
+  const selected = pending?.kind === 'restored' ? pending.skills : selection;
+  const query = search?.trim().toLowerCase().replace(/^\//, '') ?? '';
+  const matches = catalog?.filter(skill => title(skill.name).toLowerCase().includes(query.replaceAll('-', ' '))) ?? [];
+  const picker = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
   const history = useRef<HTMLDivElement>(null);
   const runs = data?.runs ?? [];
   const current = runs.find(active) ?? runs.at(-1);
   const busy = current && active(current);
   const usage = current?.usage;
+
+  useEffect(() => {
+    if (!visible || !data?.enabled) return;
+    const controller = new AbortController();
+    fetch('/api/skills', { cache: 'no-store', redirect: 'manual', signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]) })
+      .then(async response => {
+        if (controller.signal.aborted || props.denied(response)) return;
+        if (!response.ok) throw Error();
+        const items = await response.json();
+        if (!controller.signal.aborted) setCatalog(items);
+      }).catch(() => { if (!controller.signal.aborted) setCatalog(null); });
+    return () => controller.abort();
+  }, [visible, data?.enabled, props.denied, props.refreshId]);
+
+  const blocked = sending || offline || !data?.enabled || !!data.paused;
+  const canPick = !blocked && !pending && !!catalog?.length;
+  const open = canPick && search !== undefined;
+  useEffect(() => {
+    if (!visible || activity || !canPick) setSearch(undefined);
+  }, [visible, activity, canPick]);
+  useEffect(() => {
+    if (!open) return;
+    function outside(event: PointerEvent) {
+      if (!picker.current?.contains(event.target as Node)) setSearch(undefined);
+    }
+    document.addEventListener('pointerdown', outside);
+    return () => document.removeEventListener('pointerdown', outside);
+  }, [open]);
+
+  function toggle(name: string) {
+    setSelection(selection.includes(name) ? selection.filter(item => item !== name) : [...selection, name]);
+    setSearch('');
+  }
+  function close() {
+    setSearch(undefined);
+    composer.current?.focus();
+  }
 
   useEffect(() => {
     const pane = history.current;
@@ -131,7 +183,6 @@ export function Chat(props: ChatProps) {
   }, [visible, activity, pending, current?.requestId, current?.status]);
 
   if (!visible) return null;
-  const blocked = sending || offline || !data?.enabled;
   const restoring = pending?.kind === 'restored';
   const canSend = !blocked && !busy && !message && !delivered && !!draft.trim();
   return <div className={'chat-grid' + (activity ? ' show-activity' : '')}>
@@ -147,7 +198,7 @@ export function Chat(props: ChatProps) {
             </button>)}</> : <a href="#workspace">Open Workspace <ChevronRight/></a>}
         </div>}
         {runs.map(run => <article key={run.requestId}>
-          <div className="question">{run.text}</div>
+          <div className="question">{!!run.skills?.length && <small>{run.skills.map(s => title(s.name)).join(' · ')}</small>}{run.text}</div>
           <div className="reply"><span className="pi-mark">π</span><div>
             {run.answer && <p>{run.answer}</p>}
             {run.status === 'failed' ? <><p role="alert">{run.error || 'Chat stopped before completing.'}</p><a href="#workspace">Open Workspace <ChevronRight/></a></>
@@ -159,7 +210,7 @@ export function Chat(props: ChatProps) {
             </div> : !run.answer && <p>{label[run.status]}</p>}
           </div></div>
         </article>)}
-        {message && !delivered && <div className="question">{message.text}</div>}
+        {message && !delivered && <div className="question">{!!message.skills.length && <small>{message.skills.map(title).join(' · ')}</small>}{message.text}</div>}
       </div>
       <div className="compose">
         {notice && <p role="alert">{notice}</p>}
@@ -172,29 +223,71 @@ export function Chat(props: ChatProps) {
           {restoring && data && <p>Delivery unconfirmed. Retype the original message to retry with the same ID.</p>}
           {pending && (restoring || notice) && !sending && <button onClick={clearPending}>Dismiss pending request</button>}
         </>}
-        {data && !data.enabled && <p>Chat is disabled. Today and Workspace still work.</p>}
+        {data?.paused ? <p role="alert">{data.paused}</p> : data && !data.enabled && <p>Chat is disabled. Today and Workspace still work.</p>}
+        {catalog === null && data?.enabled && <small>Skills unavailable. Refresh to try again.</small>}
         <form onSubmit={event => {
           event.preventDefault();
           if (!canSend) return;
-          void submit({ requestId: pendingId ?? crypto.randomUUID(), text: draft.trim() });
+          void submit({ requestId: pendingId ?? crypto.randomUUID(), text: draft.trim(), skills: selected });
           setDraft('');
         }}>
+          {!!selected.length && <div className="skill-chips" aria-label="Selected skills">{selected.map(name =>
+            <button type="button" key={name} disabled={!!pending} aria-label={pending ? title(name) : `Remove ${title(name)}`}
+              onClick={() => setSelection(selection.filter(item => item !== name))}>{guides.get(name)?.short ?? name}{!pending && <X/>}</button>)}</div>}
           <textarea ref={composer} aria-label="Message Pi" maxLength={messageLimit} rows={2} value={draft} readOnly={!!message}
-            placeholder={busy ? 'Draft your next message…' : 'Message Pi…'} onChange={e => setDraft(e.target.value)}
+            placeholder={busy ? 'Draft your next message…' : 'Message Pi…'} onChange={e => {
+              const { value, selectionStart: pos } = e.currentTarget;
+              const input = e.nativeEvent as InputEvent;
+              if (canPick && input.inputType === 'insertText' && input.data === '/' && !input.isComposing && /(?:^|\s)\/$/.test(value.slice(0, pos))) {
+                setDraft(value.slice(0, pos - 1) + value.slice(pos));
+                e.currentTarget.setSelectionRange(pos - 1, pos - 1);
+                setSearch('');
+              } else setDraft(value);
+            }}
             onKeyDown={e => {
               if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && matchMedia('(pointer:fine)').matches) {
                 e.preventDefault(); e.currentTarget.form?.requestSubmit();
               }
             }}/>
-          <button className="primary" aria-label="Send message" disabled={!canSend}><ArrowUp/></button>
+          <div className="skill-tools">
+            <div ref={picker} onKeyDown={e => { if (e.key === 'Escape') close(); }} onBlur={e => {
+              if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) setSearch(undefined);
+            }}>
+              {open && <div className="skill-menu" role="group" aria-label="Choose skills">
+                <div className="skill-tools"><strong>Choose skills</strong><button type="button" aria-label="Close skill menu" onClick={close}><X/></button></div>
+                <input autoFocus autoComplete="off" aria-label="Search skills" placeholder="Search skills or type /work…" value={search}
+                  onChange={e => setSearch(e.target.value)} onKeyDown={e => {
+                    if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
+                    e.preventDefault();
+                    if (matches[0]) toggle(matches[0].name);
+                  }}/>
+                {!matches.length && <p>No matching skill. Try work, memory or status.</p>}
+                {matches.map(({ name, description }) => {
+                  const guide = guides.get(name);
+                  const Icon = guide?.icon ?? Layers;
+                  return <button type="button" className="skill-option" key={name} aria-pressed={selected.includes(name)} onClick={() => toggle(name)}>
+                    <Icon/><span>{query ? '/' + name : title(name)}<small>{guide?.hint ?? description}</small></span>
+                    <span>{selected.includes(name) && <Check/>}</span>
+                  </button>;
+                })}
+                <div className="skill-tools"><button type="button" disabled={!selection.length} onClick={() => setSelection([])}>Clear all</button>
+                  <small aria-live="polite">{selection.length} selected</small><button type="button" className="primary" onClick={close}>Done</button></div>
+              </div>}
+              {!!catalog?.length && <button type="button" className="skill-trigger" disabled={!canPick} aria-expanded={open}
+                onClick={() => open ? close() : setSearch('')}><Layers/>Skills<ChevronDown/></button>}
+            </div>
+            <button className="primary" aria-label="Send message" disabled={!canSend}><ArrowUp/></button>
+          </div>
         </form>
-        <small aria-live="polite">{sending ? 'Sending…' : pending && !delivered ? 'Confirming delivery' : current?.decision ? 'Review the task before sending another message' : current ? label[current.status] : 'Pi will ask before adding tasks.'}{draft.length >= messageLimit * 0.9 && ` · ${draft.length}/${messageLimit}`}</small>
+        <small aria-live="polite">{sending ? 'Sending…' : pending && !delivered ? 'Confirming delivery' : current?.decision ? 'Review the task before sending another message' : selected.length ? 'Skills apply to this message only. Tasks still need approval.' : canPick ? 'Choose Skills or type / to search.' : current ? label[current.status] : 'Pi will ask before adding tasks.'}{draft.length >= messageLimit * 0.9 && ` · ${draft.length}/${messageLimit}`}</small>
       </div>
     </div>
     <aside className="run-panel">
       <div className="chat-title"><h2><Activity/>Activity</h2><a href="#chat"><ArrowLeft/>Chat</a></div>
+      {data?.paused && <p role="alert">{data.paused}</p>}
       {current ? <>
         <small>Request {current.requestId.slice(0, 8)} · {new Date(current.createdAt).toLocaleTimeString([], { hour:'numeric', minute:'2-digit' })}</small>
+        {current.skills?.map(skill => <small key={skill.name}>{title(skill.name)} · v{skill.version}</small>)}
         <ol>{current.steps.map((step, i) => <li key={i}>{step}</li>)}</ol>
         {current.error && <p role="alert">{current.error}</p>}
         {current.decision && <a href="#chat">Review in Chat <ChevronRight/></a>}

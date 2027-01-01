@@ -28,7 +28,9 @@ The runner image includes only the four named `runtime-skills/<name>/SKILL.md` f
 
 ## Interactive Chat
 
-`/api/chat` accepts a message and UUID, or a decision for a pending task. Retrying a message requires the original UUID and text. The browser refreshes the latest 20 Pi submissions and their Activity without triggering inference. Closing the tab does not cancel a run. Unsent drafts stay in memory only.
+Choose **Skills** or type `/` at the start of a word to select one or more guides for the next message. Enter toggles the first search result. Done or Escape returns to the draft. Activity shows the versions used. With guides selected, only a selection that includes Managing work can propose a task. Every proposal still needs approval. If a pending run’s package changes, Chat pauses until the original package is restored.
+
+`/api/chat` accepts a message and UUID with an optional ordered `skills` array of unique names, or a decision for a pending task. Retrying a message requires the original UUID, text and ordered selection. The browser refreshes the latest 20 Pi submissions and their Activity without triggering inference. Closing the tab does not cancel a run. Unsent drafts stay in memory only.
 
 Inference is off by default. Only an explicitly enabled browser runner (`CHAT_ENABLED=1` and a server-side `OPENAI_API_KEY`) can use GPT-5.4 mini through Pi's Responses adapter. Enabling it sends recent conversation content and tool results to OpenAI. The local tests substitute synthetic Responses events. No API key belongs in browser assets, storage, or logs. Background jobs are outside this interactive path and must use Workers AI.
 

@@ -1,7 +1,7 @@
 .chat-page { max-width: 1170px; padding-block: 32px 18px; }
 .chat-grid { display: grid; grid-template-columns: minmax(0,1fr) 300px; gap: 16px 5%; }
 .conversation { display: flex; flex-direction: column; height: calc(100dvh - 120px); min-height: 460px; }
-.chat-title, .chat-title h2, .reply, .decision > div, .compose form, .chat-offline { display:flex; align-items:center; gap:10px; }
+.chat-title, .chat-title h2, .reply, .decision > div, .skill-tools, .chat-offline { display:flex; align-items:center; gap:10px; }
 .chat-title { justify-content: space-between; margin-bottom: 18px; }
 .chat-title h1 { font-size: 34px; }
 .chat-title a { display: none; padding-inline: 0; color: var(--accent); }
@@ -22,11 +22,28 @@
 .decision { padding: 18px; border: 1px solid var(--accent); background: var(--panel); border-radius: 15px; }
 .decision > div { flex-wrap: wrap; margin-block: 15px 10px; }
 .decision button:last-child { border: 1px solid var(--line); }
-.compose form { align-items: end; padding: 10px; margin-block: 10px 6px; background: var(--panel); border: 1px solid var(--line); border-radius: 18px; box-shadow: 0 3px 16px #10190808; }
+.compose form { position: relative; padding: 10px; margin-block: 10px 6px; background: var(--panel); border: 1px solid var(--line); border-radius: 18px; box-shadow: 0 3px 16px #10190808; }
 .compose form:focus-within { border-color: var(--accent); }
 .compose textarea { background: transparent; border: none; outline: none; resize: none; margin: 0; }
 .compose svg { width: 21px; height: 21px; }
 .compose small { text-align: center; }
+.skill-tools { justify-content: space-between; font-size: 14px; }
+.skill-trigger, .skill-chips button, .skill-option[aria-pressed=true], .skill-option:hover { color: var(--accent); background: var(--wash); }
+.skill-menu { position: absolute; z-index: 2; bottom: calc(100% + 8px); left: 0; width: min(420px,100%); max-height: calc(100dvh - 350px); overflow: auto; border: 1px solid var(--line); background: var(--panel); padding: 8px 12px 12px; border-radius: 18px; box-shadow: 0 10px 32px #10190820; }
+.skill-menu input { margin: 2px 0 10px; }
+.skill-option { width: 100%; text-align: left; justify-content: start; padding: 10px 8px; margin: 4px 0; }
+.skill-option svg { flex-shrink: 0; color: var(--accent); }
+.skill-option small { text-align: left; margin-top: 2px; }
+.skill-option span:last-child { margin-left: auto; display: grid; place-items: center; border: 1px solid var(--line); border-radius: 6px; min-width: 23px; height: 23px; }
+.skill-menu .skill-tools:last-child { border-top: 1px solid var(--line); padding-top: 10px; }
+.skill-chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.skill-chips button { font-size: 13px; min-height: 34px; padding: 5px 9px; gap: 4px; }
+.skill-chips svg { width: 15px; height: 15px; }
+.question small { margin-bottom: 5px; color: var(--accent); }
+.run-panel > small { margin-bottom: 6px; }
+@media(max-height:640px) {
+  .skill-menu { position: fixed; inset: 10px; margin: auto; width: min(420px,95%); max-height: calc(100dvh - 20px); height: fit-content; z-index: 10; }
+}
 .run-panel { border-left: 1px solid var(--line); padding: 8px 0 0 28px; }
 .run-panel ol { list-style: none; padding: 0; margin: 24px 0 10px; }
 .run-panel li { position: relative; padding: 0 0 18px 24px; font-size: 14px; }
