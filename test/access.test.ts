@@ -175,6 +175,7 @@ test('Incompatible pending pins pause Chat before runner resume while Workspace 
   const send = device();
   const owner = { [assertion]: await sign(), origin };
   const body = JSON.stringify({ requestId: 'synthetic' });
+  assert.equal(JSON.parse((await send('/schedules', owner)).text).paused, true);
   assert.equal((await send('/requests', owner, body)).status, 409);
   assert.equal((await send('/requests/synthetic', owner)).status, 404);
   await workspace({ kind: 'task', record: { ...task, id: crypto.randomUUID(), title: 'Available while paused' } });
@@ -184,6 +185,7 @@ test('Incompatible pending pins pause Chat before runner resume while Workspace 
   assert.equal(payloads.length, 1);
   await device.restart();
   assert.equal((await chat()).paused, undefined);
+  assert.equal(JSON.parse((await send('/schedules', owner)).text).paused, false);
   await chat({ decisionId, allow: false });
   await t.waitFor(async () => assert.equal((await chat()).runs[1].answer, 'Recovered'));
   assert.equal(payloads.length, 3);
