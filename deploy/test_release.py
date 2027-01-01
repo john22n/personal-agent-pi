@@ -1,6 +1,8 @@
 import hashlib
+import io
 import json
 from pathlib import Path
+import tarfile
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -11,6 +13,27 @@ import release
 
 
 class ReleaseTest(unittest.TestCase):
+    def test_load_accepts_only_the_published_id_or_its_verified_manifest(self):
+        config = 'sha256:' + 'a' * 64
+        data = json.dumps({'config': {'digest': config}}).encode()
+        digest = hashlib.sha256(data).hexdigest()
+        manifest = 'sha256:' + digest
+        with tempfile.TemporaryDirectory() as path:
+            archive = Path(path) / 'runner.tar.gz'
+            with tarfile.open(archive, 'w:gz') as tar:
+                member = tarfile.TarInfo('blobs/sha256/' + digest)
+                member.size = len(data)
+                tar.addfile(member, io.BytesIO(data))
+            for loaded in (config, manifest):
+                host = SimpleNamespace(docker=lambda *args, **kw: 'Loaded image ID: ' + loaded)
+                self.assertEqual(release.load_image(host, archive, config), loaded)
+            with self.assertRaises(RuntimeError):
+                release.load_image(host, archive, 'sha256:' + 'b' * 64)
+            with tarfile.open(archive, 'w:gz') as tar:
+                tar.addfile(member, io.BytesIO(data.replace(b'aaa', b'bbb')))
+            with self.assertRaises(RuntimeError):
+                release.load_image(host, archive, config)
+
     def test_retire_preserves_recovery_chain_and_unmanaged_or_shared_resources(self):
         keep = {'active', 'rollback', 'predecessor'}
         containers = keep | {'legacy', 'obsolete', 'shared', 'tagged'}

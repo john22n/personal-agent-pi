@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import zipfile
 
@@ -89,6 +90,26 @@ def download(artifact, folder):
         with z.open('runner.tar.gz') as src, (folder / 'runner.tar.gz').open('wb') as dest:
             shutil.copyfileobj(src, dest)
     return image
+
+
+def load_image(host, archive, published):
+    output = host.docker('load', '-i', str(archive), timeout=600)
+    match = re.fullmatch(r'Loaded image ID: (sha256:[a-f0-9]{64})', output)
+    require(match, 'Expected one untagged Docker image')
+    loaded = match[1]
+    if loaded == published:
+        return loaded
+    # The classic store identifies images by config; containerd can return the OCI manifest.
+    with tarfile.open(archive, 'r|gz') as tar:
+        for member in tar:
+            if member.name != 'blobs/' + loaded.replace(':', '/'):
+                continue
+            require(member.isfile() and 0 < member.size <= 2**20, 'Invalid image manifest')
+            data = tar.extractfile(member).read()
+            require('sha256:' + hashlib.sha256(data).hexdigest() == loaded
+                    and json.loads(data)['config']['digest'] == published, 'Image identity mismatch')
+            return loaded
+    raise RuntimeError('Loaded manifest missing from release')
 
 
 def switch(host, sha, image):
@@ -215,8 +236,8 @@ def main():
     require(shutil.disk_usage(STATE).free > 2 * 1024**3, 'Insufficient staging space')
     with tempfile.TemporaryDirectory(dir=STATE) as tmp:
         folder = Path(tmp)
-        image = download(artifact, folder)
-        host.docker('load', '-i', str(folder / 'runner.tar.gz'), timeout=600)
+        published = download(artifact, folder)
+        image = load_image(host, folder / 'runner.tar.gz', published)
         info, = json.loads(host.docker('image', 'inspect', image))
         require(info['Id'] == image and info['Config']['Labels']['org.opencontainers.image.revision'] == sha
                 and info['Config']['User'] == 'node' and not info['Config'].get('Volumes'), 'Image mismatch')
