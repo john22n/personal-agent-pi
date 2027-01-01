@@ -1,0 +1,156 @@
+import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
+import { lazyStream, type Message, type Provider, type Usage } from '@earendil-works/pi-ai';
+import { openaiProvider } from '@earendil-works/pi-ai/providers/openai';
+import { defineDoc, type Harness } from '@earendil-works/pi-durable';
+
+export type ChatConfig = { apiKey: string; fetch?: typeof fetch };
+
+export const chatModel = { provider: 'openai', modelId: 'gpt-5.4-mini' };
+export const maxTurns = 3;
+const maxOutputTokens = 1024;
+
+export const chatErrors = {
+  stream: 'Chat stream failed. Try again in a minute.',
+  auth: 'Provider authentication failed.', quota: 'Provider usage limit reached.',
+  budget: 'Chat budget exhausted.', rounds: 'Chat round limit reached.',
+  input: 'Chat request exceeds the input limit.',
+};
+
+// Local safety ceiling, not a claim about the organization's remaining credits.
+// No automatic refill: a restart or a new calendar month can't authorize spending.
+type PauseReason = 'auth' | 'quota' | 'stream';
+const budget = defineDoc<{ remainingMicros: number; pause?: { until: number; reason: PauseReason } }>({
+  kind: 'owner.chat.budget', version: 1, scope: 'session',
+  initial: () => ({ remainingMicros: 1_000_000 }),
+  checkpointWhen: () => true,
+});
+// 32 KiB of request data at $0.75/M, 1024 output at $4.50/M, plus framing headroom.
+const reserve = 40_000;
+
+export function inputTokens(usage: Usage) {
+  return usage.input + usage.cacheRead + usage.cacheWrite;
+}
+
+export function completeReceipt(usage: Usage) {
+  return inputTokens(usage) > 0 && usage.output > 0;
+}
+
+function recentTurns(messages: Message[]) {
+  const last = messages.findLastIndex(m => m.role === 'user');
+  if (last < 0 || messages.slice(last).filter(m => m.role === 'assistant').length >= maxTurns) {
+    throw Error(chatErrors.rounds);
+  }
+  // Never split a tool call from its result or drop the initial instructions/tools.
+  let start = last;
+  let bytes = 0;
+  for (let i = last; i >= 0; i--) {
+    bytes += Buffer.byteLength(JSON.stringify(messages[i]));
+    if (bytes > 16_384) break;
+    if (messages[i].role === 'user') start = i;
+  }
+  return [...messages.slice(0, start).filter(m => m.role === 'system'), ...messages.slice(start)];
+}
+
+export function chatProvider(config: ChatConfig | undefined, session: () => Harness): Provider<'openai-responses'> {
+  const openai = openaiProvider();
+  const stream: Provider<'openai-responses'>['streamSimple'] = (model, transcript, options) => {
+    async function* generate() {
+      if (!config?.apiKey || model.id !== chatModel.modelId) throw Error('Chat is not configured.');
+      const messages = recentTurns(transcript.messages);
+      const harness = session();
+      let failure = 'Chat request failed.';
+      let reserved = false;
+      let streaming = false;
+      let validReceipt = false;
+      async function pause(reason: PauseReason) {
+        streaming = false;
+        failure = chatErrors[reason];
+        await harness.commit(async tx => {
+          (await tx.doc(budget)).pause = { until: Date.now() + 60_000, reason };
+        }, context);
+      }
+      const events = openai.streamSimple(model, { ...transcript, messages }, {
+        ...options, apiKey: config.apiKey, maxRetries: 0, maxTokens: maxOutputTokens, cacheRetention: 'none',
+        signal: AbortSignal.any([AbortSignal.timeout(45_000), ...(options?.signal ? [options.signal] : [])]),
+        async onPayload(payload, target) {
+          const body = await options?.onPayload?.(payload, target) ?? payload;
+          return { ...body as object, max_output_tokens: maxOutputTokens, parallel_tool_calls: false, store: false };
+        },
+        async onProviderStreamEvent(data) {
+          const event = data as { type?: string; code?: string; response?: { error?: { code?: string }; usage?: {
+            input_tokens: number; output_tokens: number; input_tokens_details?: { cached_tokens?: number };
+          } } };
+          if (event?.type === 'response.completed' || event?.type === 'response.incomplete') {
+            const raw = event.response?.usage;
+            const cached = raw?.input_tokens_details?.cached_tokens ?? 0;
+            validReceipt = !!raw && Number.isSafeInteger(raw.input_tokens) && raw.input_tokens > 0 &&
+              Number.isSafeInteger(raw.output_tokens) && raw.output_tokens > 0 &&
+              Number.isSafeInteger(cached) && cached >= 0 && cached <= raw.input_tokens;
+          }
+          const code = event?.type === 'error' ? event.code : event?.type === 'response.failed' ? event.response?.error?.code : undefined;
+          if (!code) return;
+          if (['insufficient_quota', 'rate_limit_exceeded', 'usage_limit_reached', 'billing_hard_limit_reached'].includes(code)) await pause('quota');
+          if (['invalid_api_key', 'authentication_error', 'permission_denied', 'invalid_authentication'].includes(code)) await pause('auth');
+        },
+        async fetch(url, init) {
+          if (reserved || String(url) !== 'https://api.openai.com/v1/responses' ||
+              typeof init?.body !== 'string' || Buffer.byteLength(init.body) > 32_768) {
+            failure = chatErrors.input;
+            throw Error(failure);
+          }
+          const blocked = await harness.commit(async tx => {
+            const funds = await tx.doc(budget);
+            if (funds.pause && funds.pause.until > Date.now()) return funds.pause.reason;
+            if (funds.remainingMicros < reserve) return 'budget';
+            funds.remainingMicros -= reserve;
+            return null;
+          }, context);
+          if (blocked) {
+            failure = chatErrors[blocked];
+            throw Error(failure);
+          }
+          reserved = true;
+          const response = await (config.fetch ?? fetch)(url, { ...init, redirect: 'error' });
+          streaming = response.ok;
+          if ([401, 403, 429].includes(response.status)) {
+            await pause(response.status === 429 ? 'quota' : 'auth');
+          }
+          return response;
+        },
+      });
+      for await (const event of events) {
+        if (event.type === 'error') {
+          // Named SSE errors can be consumed by the SDK before Pi sees the provider code.
+          if (streaming) await pause('stream');
+          event.error.errorMessage = failure;
+        }
+        if (event.type === 'done' && reserved) {
+          const { usage } = event.message;
+          // Normalization alone cannot distinguish missing input from fully cached input.
+          if (!validReceipt) {
+            usage.input = usage.cacheRead = usage.cacheWrite = usage.output = usage.totalTokens = 0;
+            usage.cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+          }
+          // A missing receipt, interruption or crash leaves the full reservation charged.
+          if (completeReceipt(usage) && Number.isFinite(usage.cost.total) && usage.cost.total > 0) {
+            await harness.commit(async tx => {
+              const funds = await tx.doc(budget);
+              funds.remainingMicros += reserve - Math.ceil(usage.cost.total * 1_000_000);
+            }, context);
+          }
+        }
+        yield event;
+      }
+    }
+    return lazyStream(model, async () => generate(), undefined, options?.signal);
+  };
+  return {
+    id: openai.id, name: openai.name, baseUrl: openai.baseUrl,
+    getModels: () => openai.getModels().filter(m => m.id === chatModel.modelId),
+    auth: { apiKey: { name: 'Chat', async resolve() {
+      return config?.apiKey ? { auth: { apiKey: config.apiKey } } : undefined;
+    } } },
+    stream: (model, transcript, options) => stream(model, transcript, { signal: options?.signal }),
+    streamSimple: stream,
+  };
+}

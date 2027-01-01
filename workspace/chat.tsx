@@ -1,0 +1,209 @@
+import { useEffect, useRef, useState } from 'react';
+import { Activity, ArrowLeft, ArrowUp, Check, ChevronRight, ListPlus, MessageCircle } from 'lucide-react';
+import type { ChatRun } from '../src/chat.ts';
+import { messageLimit } from '../src/chat-limits.ts';
+import './chat.css';
+
+type Snapshot = { enabled: boolean; runs: ChatRun[] };
+type Input = { requestId: string; text: string };
+type Pending = { kind: 'restored'; requestId: string } | { kind: 'message'; input: Input };
+type Decision = { decisionId: string; allow: boolean };
+const pendingKey = 'pi.pendingRequest';
+const label = { accepted: 'Accepted', queued: 'Queued', running: 'Running', waiting: 'Review needed', completed: 'Completed', failed: 'Failed' };
+const active = (run: ChatRun) => run.status !== 'completed' && run.status !== 'failed';
+
+type ChatProps = {
+  visible: boolean; activity: boolean; refreshId: number; denied: (response: Response) => boolean;
+};
+
+function useChatDelivery({ visible, refreshId, denied }: Omit<ChatProps, 'activity'>) {
+  const [data, setData] = useState<Snapshot>();
+  const [draft, setDraft] = useState('');
+  // Keep only the retry identity across reloads. Message text stays in memory.
+  const [pending, setPending] = useState<Pending | undefined>(() => {
+    const requestId = sessionStorage.getItem(pendingKey);
+    return requestId ? { kind: 'restored', requestId } : undefined;
+  });
+  const message = pending?.kind === 'message' ? pending.input : undefined;
+  const pendingId = pending?.kind === 'restored' ? pending.requestId : message?.requestId;
+  const [sending, setSending] = useState(false);
+  const [offline, setOffline] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [revision, setRevision] = useState(0);
+
+  function clearPending() {
+    sessionStorage.removeItem(pendingKey);
+    setPending(undefined);
+    setNotice('');
+  }
+
+  useEffect(() => {
+    if (!visible || sending) return;
+    const controller = new AbortController();
+    let timer: number;
+    let misses = 0;
+    async function load() {
+      try {
+        const response = await fetch('/api/chat', { cache: 'no-store', redirect: 'manual',
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]) });
+        if (controller.signal.aborted || denied(response)) return;
+        if (!response.ok) throw Error();
+        const snapshot: Snapshot = await response.json();
+        if (controller.signal.aborted) return;
+        setData(snapshot);
+        setOffline(false);
+        // The watch may trail admission. Bound fast reads for lost submissions or IDs outside recent history.
+        const missing = pendingId && !snapshot.runs.some(r => r.requestId === pendingId);
+        const confirming = missing && ++misses <= 12;
+        if (message && misses === 13) setNotice('Message not visible in recent activity. Check before retrying.');
+        const running = snapshot.runs.some(r => active(r) && r.status !== 'waiting');
+        timer = window.setTimeout(load, confirming || running ? 900 : 30000);
+      } catch {
+        if (!controller.signal.aborted) setOffline(true);
+      }
+    }
+    void load();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [visible, refreshId, denied, pendingId, message, sending, revision]);
+
+  // Never silently turn a partially retyped retry into a new message.
+  const delivered = !!pendingId && data?.runs.some(run => run.requestId === pendingId);
+  useEffect(() => {
+    if (delivered && !sending && !draft) clearPending();
+  }, [delivered, sending, draft]);
+
+  async function submit(command: Input | Decision) {
+    if (sending) return;
+    setSending(true);
+    setNotice('');
+    try {
+      if ('text' in command) {
+        setPending({ kind: 'message', input: command });
+        sessionStorage.setItem(pendingKey, command.requestId);
+      }
+      const response = await fetch('/api/chat', { method: 'POST', redirect: 'manual',
+        headers: { 'content-type': 'application/json' }, body: JSON.stringify(command), signal: AbortSignal.timeout(15000) });
+      if (denied(response)) return;
+      if ([400, 409, 413].includes(response.status)) {
+        if ('text' in command) {
+          if (pendingId === command.requestId) setPending({ kind: 'restored', requestId: command.requestId });
+          else clearPending();
+          setDraft(command.text);
+        }
+        setNotice(response.status === 409 ? 'This request changed. Check the latest activity.'
+          : 'Could not accept this request. Check the message and try again.');
+      } else if (!response.ok) throw Error();
+    } catch {
+      setNotice('Could not confirm delivery. Check the latest activity.');
+    } finally {
+      setSending(false);
+      setRevision(n => n + 1);
+    }
+  }
+
+  return { data, draft, setDraft, pending, message, pendingId, sending, offline, notice, delivered,
+    clearPending, submit, reconnect: () => setRevision(n => n + 1) };
+}
+
+export function Chat(props: ChatProps) {
+  const { visible, activity } = props;
+  const { data, draft, setDraft, pending, message, pendingId, sending, offline, notice, delivered,
+    clearPending, submit, reconnect } = useChatDelivery(props);
+  const composer = useRef<HTMLTextAreaElement>(null);
+  const history = useRef<HTMLDivElement>(null);
+  const runs = data?.runs ?? [];
+  const current = runs.find(active) ?? runs.at(-1);
+  const busy = current && active(current);
+  const usage = current?.usage;
+
+  useEffect(() => {
+    const pane = history.current;
+    if (!pane) return;
+    function revealLatest() {
+      if (!pane?.clientHeight) return;
+      const decision = pane.querySelector('.decision');
+      if (decision) decision.scrollIntoView({ block: 'nearest' });
+      else pane.scrollTop = pane.scrollHeight;
+    }
+    const observer = new ResizeObserver(revealLatest);
+    observer.observe(pane);
+    return () => observer.disconnect();
+  }, [visible, activity, pending, current?.requestId, current?.status]);
+
+  if (!visible) return null;
+  const blocked = sending || offline || !data?.enabled;
+  const restoring = pending?.kind === 'restored';
+  const canSend = !blocked && !busy && !message && !delivered && !!draft.trim();
+  return <div className={'chat-grid' + (activity ? ' show-activity' : '')}>
+    <div className="conversation">
+      <div className="chat-title"><h1>Chat</h1><a href="#activity"><Activity/>Activity<ChevronRight/></a></div>
+      <div className="chat-history" ref={history} tabIndex={0} aria-label="Conversation">
+        {!data && !offline && <p>Loading conversation…</p>}
+        {data && !runs.length && !pending && <div className="welcome">
+          <span className="pi-mark">π</span><h2>What’s on your mind?</h2>
+          {data.enabled ? <>{['Help me think through a decision', 'Create a task to plan a weekend hike'].map((text, index) =>
+            <button key={text} onClick={() => { setDraft(text); composer.current?.focus(); }}>
+              {index ? <ListPlus/> : <MessageCircle/>}{text}<ChevronRight/>
+            </button>)}</> : <a href="#workspace">Open Workspace <ChevronRight/></a>}
+        </div>}
+        {runs.map(run => <article key={run.requestId}>
+          <div className="question">{run.text}</div>
+          <div className="reply"><span className="pi-mark">π</span><div>
+            {run.answer && <p>{run.answer}</p>}
+            {run.status === 'failed' ? <><p role="alert">{run.error || 'Chat stopped before completing.'}</p><a href="#workspace">Open Workspace <ChevronRight/></a></>
+            : run.decision ? <div className="decision">
+              <strong>Add this task to Workspace?</strong><p>{run.decision.title}</p>
+              <div><button className="primary" disabled={blocked} onClick={() => submit({ decisionId: run.decision!.id, allow: true })}><Check/>Add task</button>
+                <button disabled={blocked} onClick={() => submit({ decisionId: run.decision!.id, allow: false })}>Decline</button></div>
+              <small>The task stays in Workspace. Pi shares the result with OpenAI to finish the reply.</small>
+            </div> : !run.answer && <p>{label[run.status]}</p>}
+          </div></div>
+        </article>)}
+        {message && !delivered && <div className="question">{message.text}</div>}
+      </div>
+      <div className="compose">
+        {notice && <p role="alert">{notice}</p>}
+        {message && notice && !blocked && !delivered && <button onClick={() => submit(message)}>Retry same request</button>}
+        {delivered && draft ? <>
+          <p>Original message received. Your draft hasn’t been sent.</p>
+          <button onClick={() => setDraft('')}>Discard draft</button>
+          <button onClick={clearPending}>Use as new message</button>
+        </> : !delivered && <>
+          {restoring && data && <p>Delivery unconfirmed. Retype the original message to retry with the same ID.</p>}
+          {pending && (restoring || notice) && !sending && <button onClick={clearPending}>Dismiss pending request</button>}
+        </>}
+        {data && !data.enabled && <p>Chat is disabled. Today and Workspace still work.</p>}
+        <form onSubmit={event => {
+          event.preventDefault();
+          if (!canSend) return;
+          void submit({ requestId: pendingId ?? crypto.randomUUID(), text: draft.trim() });
+          setDraft('');
+        }}>
+          <textarea ref={composer} aria-label="Message Pi" maxLength={messageLimit} rows={2} value={draft} readOnly={!!message}
+            placeholder={busy ? 'Draft your next message…' : 'Message Pi…'} onChange={e => setDraft(e.target.value)}
+            onKeyDown={e => {
+              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && matchMedia('(pointer:fine)').matches) {
+                e.preventDefault(); e.currentTarget.form?.requestSubmit();
+              }
+            }}/>
+          <button className="primary" aria-label="Send message" disabled={!canSend}><ArrowUp/></button>
+        </form>
+        <small aria-live="polite">{sending ? 'Sending…' : pending && !delivered ? 'Confirming delivery' : current?.decision ? 'Review the task before sending another message' : current ? label[current.status] : 'Pi will ask before adding tasks.'}{draft.length >= messageLimit * 0.9 && ` · ${draft.length}/${messageLimit}`}</small>
+      </div>
+    </div>
+    <aside className="run-panel">
+      <div className="chat-title"><h2><Activity/>Activity</h2><a href="#chat"><ArrowLeft/>Chat</a></div>
+      {current ? <>
+        <small>Request {current.requestId.slice(0, 8)} · {new Date(current.createdAt).toLocaleTimeString([], { hour:'numeric', minute:'2-digit' })}</small>
+        <ol>{current.steps.map((step, i) => <li key={i}>{step}</li>)}</ol>
+        {current.error && <p role="alert">{current.error}</p>}
+        {current.decision && <a href="#chat">Review in Chat <ChevronRight/></a>}
+        <div className="usage"><strong>Usage</strong>
+          <p>{usage && usage.input + usage.output > 0 ? `${usage.partial ? 'Partial count: ' : ''}${usage.input} input · ${usage.output} output tokens` : 'Token count unknown'}</p>
+          <small>{usage?.cost == null ? 'Cost unknown' : `Estimated cost · $${usage.cost.toFixed(6)}`}</small>
+        </div>
+      </> : <p>Follow your request here, from the first step to the final reply.</p>}
+    </aside>
+    {offline && <div className="chat-offline" role="alert">Chat disconnected. <button onClick={reconnect}>Reconnect</button></div>}
+  </div>;
+}

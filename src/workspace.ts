@@ -1,7 +1,7 @@
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
 import { defineDoc, type Harness } from '@earendil-works/pi-durable';
 import { createHash } from 'node:crypto';
-import { HttpError } from './http.ts';
+import { HttpError, uuidV4 } from './http.ts';
 import { countOpenTasks } from './workspace-counts.ts';
 
 type Item = { id: string; revision: number; title: string };
@@ -35,24 +35,28 @@ const receipts = defineDoc<{ next: number; entries: Receipt[] }>({
 type Change = { commandId: string } & (
   { kind: 'task'; record: Task } | { kind: 'project'; record: Project; confirmOpen?: number }
 );
-const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 function isObjectWithOnlyKeys(value: unknown, allowed: string[]): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value) &&
     Object.keys(value).every(key => allowed.includes(key));
 }
 
+export const titleLimit = 100;
+export function validTitle(title: unknown): title is string {
+  return typeof title === 'string' && !!title.trim() && title.length <= titleLimit;
+}
+
 function validChange(input: unknown): input is Change {
   if (!isObjectWithOnlyKeys(input, ['kind', 'record', 'confirmOpen', 'commandId'])) return false;
-  if (typeof input.commandId !== 'string' || !uuid.test(input.commandId)) return false;
+  if (typeof input.commandId !== 'string' || !uuidV4.test(input.commandId)) return false;
   const { kind, record, confirmOpen } = input;
   const common = ['id', 'revision', 'title', 'status'];
   const extra = kind === 'task' ? ['projectId', 'due', 'completedAt'] : ['description', 'reference', 'archived'];
   if (!isObjectWithOnlyKeys(record, [...common, ...extra])) return false;
   const { id, revision, title, status } = record;
-  if (typeof id !== 'string' || !uuid.test(id) ||
+  if (typeof id !== 'string' || !uuidV4.test(id) ||
       typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0 ||
-      typeof title !== 'string' || !title.trim() || title.length > 100) return false;
+      !validTitle(title)) return false;
   if (kind === 'task') {
     const { projectId, due, completedAt } = record;
     return confirmOpen === undefined && (status === 'open' || status === 'completed' || status === 'cancelled') &&

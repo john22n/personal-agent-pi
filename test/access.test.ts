@@ -2,11 +2,13 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { Agent, request, type OutgoingHttpHeaders } from 'node:http';
 import test, { type TestContext } from 'node:test';
+import { createRegistry, type Extension, type Registry } from '@earendil-works/pi-durable';
 import { exportJWK, generateKeyPair, SignJWT, type JWTPayload } from 'jose';
 import { authFromEnv } from '../src/access.ts';
 import { startRunner } from '../src/runner.ts';
 import { startStorage } from './backend.ts';
 import { stageAssets } from './assets.ts';
+import { fixture } from './chat-fixture.ts';
 
 const browser = {
   BROWSER_ISSUER: 'https://team.cloudflareaccess.com',
@@ -28,7 +30,7 @@ function sign(overrides: JWTPayload = {}, key = keys.privateKey) {
   }).setProtectedHeader({ alg: 'RS256', kid: jwk.kid }).sign(key);
 }
 
-async function setup(t: TestContext) {
+async function setup(t: TestContext, chatFetch?: typeof fetch) {
   const db = await startStorage(':memory:', storageToken);
   const send = globalThis.fetch;
   t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
@@ -36,13 +38,15 @@ async function setup(t: TestContext) {
     assert.equal(String(url), browser.BROWSER_ISSUER + '/cdn-cgi/access/certs');
     return Response.json({ keys: [jwk] });
   });
-  const open = () => startRunner(db.url, storageToken, authFromEnv(browser));
-  let app = await open();
-  t.after(async () => { await app.close(); await db.close(); });
+  const open = () => startRunner(db.url, storageToken, authFromEnv(browser), undefined, undefined,
+    chatFetch && { apiKey: 'fixture', fetch: chatFetch });
+  let app: Awaited<ReturnType<typeof open>> | undefined = await open();
+  t.after(async () => { await app?.close(); await db.close(); });
   function device() {
     const agent = new Agent({ keepAlive: true, maxSockets: 1 });
     t.after(() => agent.destroy());
     return async (path: string, headers: OutgoingHttpHeaders, body?: string) => {
+      assert.ok(app);
       const req = request(app.url + path, {
         agent, method: body ? 'POST' : 'GET', headers: { host: 'app.example.invalid', ...headers },
       });
@@ -54,23 +58,27 @@ async function setup(t: TestContext) {
     };
   }
   device.restart = async () => {
-    await app.close();
+    await app?.close();
+    app = undefined;
     app = await open();
   };
   return device;
 }
 
-async function workspaceClient(device: Awaited<ReturnType<typeof setup>>) {
+async function ownerClient(device: Awaited<ReturnType<typeof setup>>, path: '/workspace' | '/chat') {
   const send = device();
   const headers = { [assertion]: await sign(), origin };
   return async (input?: unknown, expected: number | 'raw' = 200) => {
-    const command = input && typeof input === 'object' ? { commandId: crypto.randomUUID(), ...input } : input;
-    const response = await send('/workspace', headers, JSON.stringify(command));
+    const command = path === '/workspace' && input && typeof input === 'object' ? { commandId: crypto.randomUUID(), ...input } : input;
+    const response = await send(path, headers, JSON.stringify(command));
     if (expected === 'raw') return response;
     assert.equal(response.status, expected);
     return JSON.parse(response.text);
   };
 }
+
+const workspaceClient = (device: Awaited<ReturnType<typeof setup>>) => ownerClient(device, '/workspace');
+const chatClient = (device: Awaited<ReturnType<typeof setup>>) => ownerClient(device, '/chat');
 
 const task = { id: crypto.randomUUID(), revision: 0, title: 'Plan', projectId: null, due: '', status: 'open' };
 const project = {
@@ -177,6 +185,222 @@ test('workspace rejects duplicate creates and stale edits across devices and run
   assert.deepEqual(JSON.parse(results.find(result => result.status === 409).text), { current: winner });
   await device.restart();
   assert.deepEqual(await second(), { tasks: [winner], projects: [] });
+});
+
+test('Chat admits before inference, queues follow-ups and deduplicates across reopen', { timeout: 15000 }, async t => {
+  const first = Promise.withResolvers<Response>();
+  let requests = 0;
+  const device = await setup(t, async () => ++requests === 1 ? first.promise : fixture('Second'));
+  const chat = await chatClient(device);
+  const input = { requestId: crypto.randomUUID(), text: 'Hello' };
+  for (const bad of [{ ...input, text: ' ' }, { ...input, text: 'x'.repeat(2001) },
+    { ...input, requestId: 'bad' }, { ...input, allow: true }]) await chat(bad, 400);
+  await chat(input);
+  await chat(input);
+  await chat({ ...input, text: 'Different' }, 409);
+  await chat({ requestId: crypto.randomUUID(), text: 'Again' });
+  await t.waitFor(async () => assert.partialDeepStrictEqual(await chat(), {
+    enabled: true, runs: [{ ...input, status: 'running' }, { text: 'Again', status: 'queued' }],
+  }));
+  first.resolve(fixture('First'));
+  await t.waitFor(async () => assert.equal((await chat()).runs[1].answer, 'Second'));
+  await device.restart();
+  await chat(input);
+  const { runs } = await chat();
+  assert.equal(runs.length, 2);
+  assert.partialDeepStrictEqual(runs[0], { ...input, status: 'completed', answer: 'First', usage: { input: 101, output: 17 } });
+  assert.deepEqual(runs[0].steps, ['Accepted', 'Running', 'Completed']);
+  assert.deepEqual(runs[1].steps, ['Accepted', 'Queued', 'Running', 'Completed']);
+  assert.ok(runs[0].usage.cost > 0);
+  assert.ok(Number.isSafeInteger(runs[0].createdAt));
+  assert.equal(requests, 2);
+});
+
+test('Chat keeps only the newest 20 runs in view without forgetting older request IDs', { timeout: 30000 }, async t => {
+  let requests = 0;
+  const device = await setup(t, async () => fixture(`Answer ${++requests}`));
+  const chat = await chatClient(device);
+  const first = { requestId: crypto.randomUUID(), text: 'First' };
+  await chat(first);
+  await t.waitFor(async () => assert.equal((await chat()).runs[0].answer, 'Answer 1'), { timeout: 5000 });
+  for (let i = 2; i <= 21; i++) await chat({ requestId: crypto.randomUUID(), text: `Question ${i}` });
+  await t.waitFor(async () => assert.equal((await chat()).runs.at(-1).answer, 'Answer 21'), { timeout: 15000, interval: 100 });
+  await chat(first);
+  const { runs } = await chat();
+  assert.equal(runs.length, 20);
+  assert.equal(runs[0].answer, 'Answer 2');
+  assert.equal(requests, 21);
+});
+
+test('Chat reopens a pending decision and only an approval creates a Workspace task', { timeout: 15000 }, async t => {
+  let requests = 0;
+  const device = await setup(t, async () => fixture(++requests % 2 ? { title: 'Plan trip' } : 'Finished'));
+  const chat = await chatClient(device);
+  const workspace = await workspaceClient(device);
+  for (const allow of [false, true]) {
+    const input = { requestId: crypto.randomUUID(), text: 'Add a trip' };
+    await chat(input);
+    const latest = async () => (await chat()).runs.at(-1);
+    await t.waitFor(async () => assert.equal((await latest()).status, 'waiting'));
+    const { decision } = await latest();
+    assert.equal(decision.title, 'Plan trip');
+    await device.restart();
+    await chat(input);
+    assert.deepEqual((await latest()).decision, decision);
+    await chat({ decisionId: crypto.randomUUID(), allow: true }, 409);
+    assert.deepEqual((await workspace()).tasks, []);
+    await chat({ decisionId: decision.id, allow });
+    await chat({ decisionId: decision.id, allow: !allow }, 409);
+    await t.waitFor(async () => assert.equal((await latest()).status, 'completed'));
+    assert.partialDeepStrictEqual((await latest()).usage, { input: 202, output: 34, partial: false });
+    assert.ok((await latest()).steps.includes(allow ? 'Task created' : 'Task denied'));
+    assert.deepEqual((await workspace()).tasks.map((item: { title: string }) => item.title), allow ? ['Plan trip'] : []);
+  }
+  assert.equal(requests, 4);
+});
+
+test('Chat reports partial totals after a second turn without a receipt, even after reopen', async t => {
+  let requests = 0;
+  const device = await setup(t, async () => ++requests === 1 ? fixture({ title: 'Plan trip' }) : fixture('Skipped', 'completed', null));
+  const chat = await chatClient(device);
+  await chat({ requestId: crypto.randomUUID(), text: 'Add a trip' });
+  await t.waitFor(async () => assert.equal((await chat()).runs[0].status, 'waiting'));
+  await chat({ decisionId: (await chat()).runs[0].decision.id, allow: false });
+  await t.waitFor(async () => assert.equal((await chat()).runs[0].status, 'completed'));
+  await device.restart();
+  assert.deepEqual((await chat()).runs[0].usage, { input: 101, output: 17, cost: null, partial: true });
+});
+
+test('Chat distinguishes fully cached input from a missing input count', async t => {
+  const cached = { input_tokens_details: { cached_tokens: 100 }, output_tokens: 8 };
+  let requests = 0;
+  const device = await setup(t, async () => fixture('Done', 'completed', ++requests === 1 ? { ...cached, input_tokens: 100 } : cached));
+  const chat = await chatClient(device);
+  for (const text of ['Complete', 'Missing']) {
+    await chat({ requestId: crypto.randomUUID(), text });
+    await t.waitFor(async () => assert.partialDeepStrictEqual((await chat()).runs.at(-1), { text, status: 'completed' }));
+  }
+  const { runs } = await chat();
+  assert.partialDeepStrictEqual(runs[0].usage, { input: 100, output: 8, partial: false });
+  assert.ok(runs[0].usage.cost > 0);
+  assert.deepEqual(runs[1].usage, { input: 0, output: 0, cost: null, partial: true });
+});
+
+test('Chat retains complete receipts when the tool round limit stops the run', async t => {
+  let requests = 0;
+  const device = await setup(t, async () => fixture({ title: `Proposal ${++requests}` }));
+  const chat = await chatClient(device);
+  await chat({ requestId: crypto.randomUUID(), text: 'Suggest a task' });
+  for (let i = 1; i <= 3; i++) {
+    await t.waitFor(async () => assert.equal((await chat()).runs[0].decision?.title, `Proposal ${i}`));
+    await chat({ decisionId: (await chat()).runs[0].decision.id, allow: false });
+  }
+  await t.waitFor(async () => assert.equal((await chat()).runs[0].error, 'Chat round limit reached.'));
+  const { usage } = (await chat()).runs[0];
+  assert.partialDeepStrictEqual(usage, { input: 303, output: 51, partial: false });
+  assert.ok(usage.cost > 0);
+  assert.equal(requests, 3);
+});
+
+test('Chat denies an expired approval without a signal instead of parking again', async t => {
+  let requests = 0;
+  const device = await setup(t, async () => fixture(++requests === 1 ? { title: 'Plan trip' } : 'Finished'));
+  const chat = await chatClient(device);
+  const workspace = await workspaceClient(device);
+  await chat({ requestId: crypto.randomUUID(), text: 'Add a trip' });
+  await t.waitFor(async () => assert.equal((await chat()).runs[0].status, 'waiting'));
+  const { decision } = (await chat()).runs[0];
+
+  // Pi captures Date.now as the Harness clock on open.
+  const now = Date.now;
+  const clock = t.mock.method(Date, 'now', () => now() + 86400000);
+  await device.restart();
+  clock.mock.restore();
+  await t.waitFor(async () => assert.equal((await chat()).runs[0].status, 'completed'));
+  assert.ok((await chat()).runs[0].steps.includes('Task denied'));
+  await chat({ decisionId: decision.id, allow: true }, 409);
+  assert.deepEqual((await workspace()).tasks, []);
+  assert.equal(requests, 2);
+});
+
+test('Chat refuses to reopen a pending call with a missing or conflicting gate', async t => {
+  let requests = 0;
+  const device = await setup(t, async () => { requests++; return fixture({ title: 'Plan trip' }); });
+  const chat = await chatClient(device);
+  await chat({ requestId: crypto.randomUUID(), text: 'Add a trip' });
+  await t.waitFor(async () => assert.equal((await chat()).runs[0].status, 'waiting'));
+  const { decision } = (await chat()).runs[0];
+
+  const prototype: Registry = Object.getPrototypeOf(createRegistry());
+  const install = prototype.install;
+  const dispatch = t.mock.fn(async () => ({}));
+  for (const mode of ['missing', 'conflict']) {
+    const mock = t.mock.method(prototype, 'install', function (this: Registry, extension: Extension) {
+      if (mode === 'missing') return;
+      install.call(this, extension);
+      install.call(this, { name: 'conflict', tools: [{ ...extension.tools![0], execute: dispatch }] });
+    });
+    await assert.rejects(device.restart(), /Missing or conflicting workspace_create_task gate/);
+    mock.mock.restore();
+  }
+  await device.restart();
+  assert.deepEqual((await chat()).runs[0].decision, decision);
+  const workspace = await workspaceClient(device);
+  assert.deepEqual((await workspace()).tasks, []);
+  assert.equal(dispatch.mock.callCount(), 0);
+  assert.equal(requests, 1);
+});
+
+test('Chat marks empty and truncated replies failed and retains partial text after reopen', async t => {
+  let requests = 0;
+  const device = await setup(t, async () => ++requests === 1 ? fixture('') : fixture('Partial', 'incomplete'));
+  const chat = await chatClient(device);
+  for (const text of ['Empty', 'Truncated']) {
+    const input = { requestId: crypto.randomUUID(), text };
+    await chat(input);
+    await t.waitFor(async () => assert.partialDeepStrictEqual((await chat()).runs.at(-1), { ...input, status: 'failed' }));
+  }
+  await device.restart();
+  const { runs } = await chat();
+  assert.equal(runs[0].answer, undefined);
+  assert.partialDeepStrictEqual(runs, [
+    { status: 'failed', error: 'Chat returned an empty answer.' },
+    { status: 'failed', error: 'Chat reached the output limit.', answer: 'Partial' },
+  ]);
+  for (const run of runs) assert.deepEqual(run.steps, ['Accepted', 'Running', 'Failed']);
+  assert.equal(requests, 2);
+});
+
+test('Chat stops queued dispatches on quota failure and remembers the pause across restart', async t => {
+  let requests = 0;
+  const first = Promise.withResolvers<Response>();
+  const device = await setup(t, async () => ++requests === 1 ? first.promise : fixture('Unexpected'));
+  const chat = await chatClient(device);
+  const input = { requestId: crypto.randomUUID(), text: 'Try' };
+  await chat(input);
+  await chat({ requestId: crypto.randomUUID(), text: 'Queued' });
+  first.resolve(Response.json({ error: { message: 'private diagnostic' } }, { status: 429 }));
+  const failed = { status: 'failed', error: 'Provider usage limit reached.' };
+  await t.waitFor(async () => assert.partialDeepStrictEqual((await chat()).runs, [failed, failed]));
+  await device.restart();
+  await chat(input);
+  await chat({ requestId: crypto.randomUUID(), text: 'After restart' });
+  await t.waitFor(async () => assert.partialDeepStrictEqual((await chat()).runs[2], failed));
+  assert.doesNotMatch(JSON.stringify(await chat()), /private diagnostic/);
+  assert.equal(requests, 1);
+  const save = await workspaceClient(device);
+  assert.equal((await save({ kind: 'task', record: task })).revision, 1);
+});
+
+test('Chat requires owner access, same-origin mutations and explicit activation', async (t) => {
+  const send = (await setup(t))();
+  const owner = { [assertion]: await sign() };
+  assert.equal((await send('/chat', {})).status, 401);
+  assert.equal((await send('/chat', owner, '{}')).status, 403);
+  assert.deepEqual(JSON.parse((await send('/chat', owner)).text), { enabled: false, runs: [] });
+  assert.equal((await send('/chat', { ...owner, origin }, JSON.stringify({
+    requestId: crypto.randomUUID(), text: 'Hello',
+  }))).status, 503);
 });
 
 test('only the signed owner can open the empty workspace and mutations require Origin', async (t) => {

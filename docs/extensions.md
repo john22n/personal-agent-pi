@@ -16,10 +16,12 @@ Pi skips missing extension names and lets later tools replace earlier tools of t
 
 | Capability | Pi interface | Application responsibility |
 | --- | --- | --- |
-| Chat and Activity | `Conversation.submit`, `watch`, entries, `pi.live`, `pi.inbox`, `pi.usage` (§§6, 9) | Admit with a stable request ID per conversation and intent. Return after admission; do not hold the HTTP request until the run finishes. Reattach from the watch snapshot, then follow changes. Stop the watch on disconnect, not the run. Expose only the owner-facing fields. |
+| Chat and Activity | `Conversation.admit`, `watch`, entries, `pi.live`, `pi.inbox`, `pi.usage` (§§6, 9) | Admit with a stable request ID per conversation and intent. Return after admission. Browsers stop polling on disconnect. The Harness owns one bounded watch shared across tabs until shutdown so each poll avoids rereading the remote transcript. Disconnecting never cancels a run. Expose only owner-facing fields. |
 | Tasks, projects and memory | Versioned session-scoped `defineDoc` or document families, `commit`, `snapshot`, `watchDoc` (§§3–4) | Keep shared owner records independent of conversation forks. A checklist item is not a Pi execution task. UI commands and `defineTool` calls use the same validation, revision checks and command deduplication. Keep indexes bounded, checkpoint changes and verify migrations. Do not maintain a second authoritative copy in SQL. |
 | Integrations | `defineExtension`, `defineTool`, typed hooks (§7) | An MCP adapter handles transport and server credentials. Expose only reviewed, namespaced tools with validated arguments, bounded results, cancellation and timeouts. Treat discovered descriptions and results as untrusted data. Defer discovery for large catalogs; discovery never grants access. |
 | Reminders and background work | Pi task definitions, sleep deadlines, signals and child tasks (§5) | Persist the next occurrence and its identity. Drive wakeups from the host, resume overdue work with an explicit late policy, and distinguish waiting from failure. Do not depend on an open tab. |
+
+Prefix model-facing tools with their capability, including local tools such as `workspace_create_task`. Its approval expires after 24 hours so an old prompt cannot authorize a later write. Interactive Chat uses the selected provider. Scheduled inference belongs to #8 and must use Workers AI.
 
 Keep model selection and spending limits in the host. A reviewed skill can supply instructions through a prompt section. It cannot install executable code, grant a permission or override a budget. Do not enable shell or code execution for MCP.
 

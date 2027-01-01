@@ -2,15 +2,25 @@
 
 This experiment tests whether Pi Durable can recover a synthetic request after the application runner disappears. The runner talks to a separate storage service. Only that service owns the database. Keep the application isolated and use synthetic inputs only.
 
-See [Extending the assistant](docs/extensions.md) for the proposed path from this experiment to Chat, owner tasks and MCP tools. The current runner still uses a synthetic model and installs no tools.
+See [Extending the assistant](docs/extensions.md) for the Pi extension boundaries. Synthetic verification uses a separate, tool-free conversation. Browser Chat can propose a local Workspace task. The owner must approve its exact title within 24 hours. No outgoing connectors are installed.
 
 The runner verifies [Cloudflare Access browser identities](docs/cloudflare.md#owner-browser-access) locally with signed test assertions. Cloudflare handles passkey sign-in. Real-device verification requires a separately approved private check.
 
-Run `npm run build` to stage Today, Workspace and More in `public/` before building the image. Use the browser-mode runner with the matching same-origin proxy configuration. `/api/workspace` reads and updates a Pi session document (512 KiB total, 16 KiB per command) without a model call. Dates follow the device calendar. Switch views, refocus the window or choose Refresh to see changes from another device. On a conflict, compare the saved version with your draft before choosing one. Editing, completing or archiving a project preserves its tasks and their IDs for future references. Reference links open only on request. There are no reminders yet.
+Run `npm run build` to stage Chat, Today, Workspace and More in `public/` before building the image. Use the browser-mode runner with the matching same-origin proxy configuration. `/api/workspace` reads and updates a Pi session document (512 KiB total, 16 KiB per command) without a model call. Dates follow the device calendar. Switch views, refocus the window or choose Refresh to see changes from another device. On a conflict, compare the saved version with your draft before choosing one. Editing, completing or archiving a project preserves its tasks and their IDs for future references. Reference links open only on request. There are no reminders yet.
 
 Each save carries a UUID `commandId`. Retry an uncertain save with the same ID and payload. The Pi session keeps the last 16 successful workspace receipts atomically with the edits. A matching retry returns the original result, even after a restart. Reusing a retained ID with different input fails. After eviction, the record revision still prevents duplicate writes; refresh to reconcile a conflict.
 
-`WorkspaceLayout` reserves a 32px row above the columns for an optional NBA/NFL score strip, using the heading gap when empty. Mobile uses one column and hides secondary content by default; Today opts into stacking its progress above tasks. Chat, activity feeds and scores are not implemented.
+`WorkspaceLayout` reserves a 32px row above the columns for an optional NBA/NFL score strip. Mobile stacks Today's progress above tasks. Chat shows Activity alongside the conversation or through a link on narrow screens. Scores are not implemented.
+
+## Interactive Chat
+
+`/api/chat` accepts a message and UUID, or a decision for a pending task. Retrying a message requires the original UUID and text. The browser refreshes the latest 20 Pi submissions and their Activity without triggering inference. Closing the tab does not cancel a run. Unsent drafts stay in memory only.
+
+Inference is off by default. Only an explicitly enabled browser runner (`CHAT_ENABLED=1` and a server-side `OPENAI_API_KEY`) can use GPT-5.4 mini through Pi's Responses adapter. Enabling it sends recent conversation content and tool results to OpenAI. The local tests substitute synthetic Responses events. No API key belongs in browser assets, storage, or logs. Background jobs are outside this interactive path and must use Workers AI.
+
+Each message allows 2,000 characters and at most three model turns. Each call allows 32 KiB of serialized input and 1,024 output tokens, with no automatic provider retry or paid fallback. The owner store starts with a non-renewing $1 safety allowance. Each dispatch reserves $0.04 before sending, then charges the usage estimate rounded up to microdollars. Unknown usage keeps the reservation. This local cap is independent of the provider balance and cannot detect spending elsewhere. Verify available credits and disable paid overages before enabling a real provider.
+
+An authentication or quota rejection pauses provider dispatch for one minute, even across a restart. During that minute queued and new messages fail locally without another reservation. They do not retry automatically. Activity marks incomplete token counts as partial and leaves the cost unknown.
 
 For the standalone verification page instead, run `npm run build:verify`. This replaces `public/index.html`. The page calls `/api/requests` and sends sign-out to Cloudflare Access. It has no standalone login or embedded credentials. Create a synthetic request on one device, enter its code on the other and compare the submission numbers. The code identifies the request and grants no access by itself.
 

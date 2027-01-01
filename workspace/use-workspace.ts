@@ -9,6 +9,7 @@ export function useWorkspace(onDenied: () => void) {
   const [data, setData] = useState<Workspace>();
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
+  const [refreshId, setRefreshId] = useState(0);
   const [today, setToday] = useState(() => localDateKey(new Date()));
   const read = useRef<AbortController | null>(null);
 
@@ -25,6 +26,7 @@ export function useWorkspace(onDenied: () => void) {
   const refresh = useCallback(async () => {
     read.current?.abort();
     const controller = read.current = new AbortController();
+    setRefreshId(id => id + 1);
     setLoading(true);
     setToday(localDateKey(new Date()));
     try {
@@ -59,5 +61,5 @@ export function useWorkspace(onDenied: () => void) {
     };
   }, [refresh]);
 
-  return { data, error, loading, today, refresh, denied };
+  return { data, error, loading, today, refresh, refreshId, denied };
 }

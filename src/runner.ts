@@ -1,19 +1,29 @@
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
 import { createModels } from '@earendil-works/pi-ai/models';
 import { fauxAssistantMessage, fauxProvider } from '@earendil-works/pi-ai/providers/faux';
-import { createRegistry, Harness, ROOT_CONVERSATION_ID } from '@earendil-works/pi-durable';
+import { AgentDoc, createRegistry, Harness, ROOT_CONVERSATION_ID } from '@earendil-works/pi-durable';
 import { readFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { body, HttpError, serve } from './http.ts';
 import { authFromEnv, createRunnerVerifier, type RunnerAuthSettings } from './access.ts';
 import { connect, type RunnerOwnership } from './remote.ts';
 import { saveWorkspace, workspace } from './workspace.ts';
+import { chatProvider, type ChatConfig } from './chat-provider.ts';
+import { openChat } from './chat.ts';
+import { taskTool, workspaceExtension } from './chat-approval.ts';
 
 function validRequestId(value: unknown): value is string {
   return typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(value);
 }
 
-async function openSession(url: string, token: string, owner: RunnerOwnership) {
+async function openSession(url: string, token: string, owner: RunnerOwnership, chatConfig?: ChatConfig) {
+  let harness: Harness;
+  const registry = createRegistry();
+  const extension = workspaceExtension(() => harness, !!chatConfig);
+  registry.install(extension);
+  // The approval gate lives inside this exact tool, not in a separately selectable hook.
+  const owners = registry.snapshot().tools().filter(({ tool }) => tool.name === taskTool);
+  if (owners.length !== 1 || owners[0].extension !== extension) throw new Error(`Missing or conflicting ${taskTool} gate`);
   const storage = await connect(url, token, owner);
   const models = createModels();
   const faux = fauxProvider();
@@ -30,13 +40,26 @@ async function openSession(url: string, token: string, owner: RunnerOwnership) {
   }
   faux.setResponses([respond]);
   models.setProvider(faux.provider);
-  const harness = await Harness.open(storage, { models, registry: createRegistry() }, context);
+  const provider = chatProvider(chatConfig, () => harness);
+  models.setProvider(provider);
+  harness = await Harness.open(storage, { models, registry, settings: {
+    extensions: [], compaction: { enabled: false },
+    // Pi also uses this policy to recover interrupted synthetic checks in verification mode.
+    retry: chatConfig ? { enabled: false, maxRetries: 0 } : undefined,
+    stream: { maxRetries: 0 }, afterFailedRun: 'continue', toolExecution: 'sequential',
+  } }, context);
   try {
     const root = await harness.root(context, {
-      agent: { model: { provider: 'faux', modelId: 'faux-1' } },
+      agent: { model: { provider: 'faux', modelId: 'faux-1' }, extensions: [] },
     });
+    const selected = (await harness.snapshot(AgentDoc, root.id, context))?.extensions;
+    const agent = await root.agent(context);
+    if ((selected !== undefined && (!Array.isArray(selected) || selected.length)) || agent.extensions.length || agent.tools.length) {
+      throw new Error('Synthetic conversation must be tool-free');
+    }
+    const chat = await openChat(harness, storage, !!chatConfig, extension);
     harness.resume();
-    return { harness, root, storage };
+    return { harness, root, storage, chat };
   } catch (error) {
     await harness.close(context);
     throw error;
@@ -49,11 +72,13 @@ export async function startRunner(
   settings: RunnerAuthSettings,
   port?: number,
   host?: string,
+  chatConfig?: ChatConfig,
 ) {
   const verify = createRunnerVerifier(settings, storageToken);
   const owner: RunnerOwnership = {};
   const stop = new AbortController();
-  let active: Awaited<ReturnType<typeof openSession>> | undefined = await openSession(storageUrl, storageToken, owner);
+  const open = () => openSession(storageUrl, storageToken, owner, settings.mode === 'browser' ? chatConfig : undefined);
+  let active: Awaited<ReturnType<typeof openSession>> | undefined = await open();
   let failures = 0;
   async function supervise() {
     while (!stop.signal.aborted) {
@@ -66,7 +91,7 @@ export async function startRunner(
       await delay(250 * 2 ** failures++, undefined, { signal: stop.signal }).catch(() => {});
       if (stop.signal.aborted) return;
       try {
-        active = await openSession(storageUrl, storageToken, owner);
+        active = await open();
         if (stop.signal.aborted) await active.harness.close(context);
       } catch (error) {
         if (error instanceof HttpError && error.status < 500 && ![408, 429].includes(error.status)) return;
@@ -95,6 +120,8 @@ export async function startRunner(
       if (!session) throw new HttpError(503);
       const { root, storage } = session;
       const isWorkspace = settings.mode === 'browser' && req.url === '/workspace';
+      const isChat = settings.mode === 'browser' && req.url === '/chat';
+      if (isChat && req.method === 'GET') return session.chat.read();
       if (isWorkspace && req.method === 'GET') {
         return await session.harness.snapshot(workspace, context) ?? workspace.definition.initial();
       }
@@ -105,16 +132,16 @@ export async function startRunner(
         if (!record) throw new HttpError(404);
         return record;
       }
-      if (req.method !== 'POST' || (!isWorkspace && req.url !== '/requests')) throw new HttpError(404);
-      const input = await body(req, isWorkspace ? 16 * 1024 : 1024);
+      if (req.method !== 'POST' || (!isChat && !isWorkspace && req.url !== '/requests')) throw new HttpError(404);
+      const input = await body(req, isWorkspace || isChat ? 16 * 1024 : 1024);
       const requestId = input?.requestId;
-      if (!isWorkspace && (!validRequestId(requestId) || Object.keys(input).length !== 1)) throw new HttpError(400);
+      if (!isWorkspace && !isChat && (!validRequestId(requestId) || Object.keys(input).length !== 1)) throw new HttpError(400);
       if (queued >= 64) throw new HttpError(503);
       queued++;
       const result = tail.then(async () => {
         if (active !== session) throw new HttpError(503);
-        if (isWorkspace) {
-          const saved = await saveWorkspace(session.harness, input);
+        if (isWorkspace || isChat) {
+          const saved = isChat ? await session.chat.submit(input) : await saveWorkspace(session.harness, input);
           failures = 0;
           return saved;
         }
@@ -140,6 +167,7 @@ export async function startRunner(
     async close() {
       stop.abort();
       await service.close();
+      await active?.chat.close();
       await active?.harness.close(context);
       await supervision;
     },
@@ -153,6 +181,7 @@ if (import.meta.main) {
     authFromEnv(process.env),
     Number(process.env.PORT ?? 3000),
     process.env.HOST,
+    process.env.CHAT_ENABLED === '1' && process.env.OPENAI_API_KEY ? { apiKey: process.env.OPENAI_API_KEY } : undefined,
   );
   console.log(runner.url);
 }

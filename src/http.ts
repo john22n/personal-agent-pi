@@ -3,6 +3,8 @@ import { once } from 'node:events';
 import { authorized, encode, HttpError } from './wire.ts';
 export { body, HttpError } from './wire.ts';
 
+export const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
 export function bearerVerifier(token: string) {
   if (!token?.trim()) throw new Error('Bearer token required');
   return (req: IncomingMessage) => authorized(req.headers.authorization, token);

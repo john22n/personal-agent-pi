@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { CalendarDays, Check, ChevronRight, Circle, Ellipsis, ExternalLink, FolderClosed, Layers, ListChecks, LogOut, Moon, Monitor, Pencil, Plus, RefreshCw, Sun } from 'lucide-react';
+import { CalendarDays, Check, ChevronRight, Circle, Ellipsis, ExternalLink, FolderClosed, Layers, ListChecks, LogOut, MessageCircle, Moon, Monitor, Pencil, Plus, RefreshCw, Sun } from 'lucide-react';
 import type { Project, Task } from '../src/workspace.ts';
 import { countOpenTasks } from '../src/workspace-counts.ts';
 import { Editor } from './editor.tsx';
@@ -8,6 +8,7 @@ import { WorkspaceLayout } from './layout.tsx';
 import { useTheme } from './use-theme.ts';
 import { localDateKey, useWorkspace } from './use-workspace.ts';
 import './workspace.css';
+import { Chat } from './chat.tsx';
 
 type Filter = Task['status'] | 'all';
 const filters: [Filter, string][] = [['open', 'Open'], ['completed', 'Completed'], ['cancelled', 'Cancelled'], ['all', 'All']];
@@ -19,7 +20,8 @@ function parseRoute(hash: string) {
     projectId, showProjects,
     projectList: hash === '#projects',
     taskList: hash === '#workspace',
-    tab: hash === '#more' ? 'More' : showProjects || hash === '#workspace' ? 'Workspace' : 'Today',
+    tab: hash === '#more' ? 'More' : showProjects || hash === '#workspace' ? 'Workspace' : hash === '#today' ? 'Today' : 'Chat',
+    activity: hash === '#activity',
   };
 }
 
@@ -33,7 +35,7 @@ function App() {
     setEditing(undefined);
     setNotice('');
   }, []);
-  const { data, error, loading, today, refresh, denied } = useWorkspace(onDenied);
+  const { data, error, loading, today, refresh, refreshId, denied } = useWorkspace(onDenied);
 
   useEffect(() => {
     function navigate() {
@@ -81,15 +83,16 @@ function App() {
 
   return <>
     <header><div className="bar">
-      <a className="brand" href="#today"><span>π</span>Pi Agent</a>
-      <nav aria-label="Main">{([['Today', '#today', CalendarDays], ['Workspace', '#workspace', Layers], ['More', '#more', Ellipsis]] as const).map(([name, href, Icon]) =>
+      <a className="brand" href="#chat"><span>π</span>Pi Agent</a>
+      <nav aria-label="Main">{([['Chat', '#chat', MessageCircle], ['Today', '#today', CalendarDays], ['Workspace', '#workspace', Layers], ['More', '#more', Ellipsis]] as const).map(([name, href, Icon]) =>
         <a key={name} href={href} aria-current={tab === name ? 'page' : undefined}><Icon/>{name}</a>)}</nav>
       <button className="refresh" disabled={loading} onClick={refresh}><RefreshCw/> {loading ? 'Refreshing' : 'Refresh'}</button>
     </div></header>
-    <main>
+    <main className={tab === 'Chat' ? 'chat-page' : undefined}>
       {error && <div role="alert">{error} {data && 'Showing the last loaded data.'} {error.startsWith('Could') ? <button onClick={refresh}>Retry</button> : <a href="/">Reload</a>}</div>}
       {!data && loading && <p role="status">Loading your workspace…</p>}
-      {data && <>
+      {data && <Chat visible={tab === 'Chat'} activity={route.activity} refreshId={refreshId} denied={denied}/>}
+      {data && tab !== 'Chat' && <>
         <div className="heading"><div>
           {project ? <a className="back" href="#projects">‹ All projects</a> : <small>{new Date(today+'T12:00').toLocaleDateString('en-US', {weekday:'long', month:'long', day:'numeric'})}</small>}
           <h1>{title}</h1>
