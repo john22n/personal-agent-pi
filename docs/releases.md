@@ -12,7 +12,7 @@ The VPS checks the effective branch rules before loading an image and again befo
 
 ## One-time host setup
 
-This is an upgrade for the existing pinned browser installation, not a generic Docker host installer. Keep the host's reviewed private cutover library and boot configuration outside Git. Never install a root helper from a downloaded build artifact.
+This upgrade requires the Chat-enabled runner and its single-image boot guard. Earlier browser installations must complete the Chat migration first. Keep the host's reviewed private cutover library and boot configuration outside Git. Never install a root helper from a downloaded build artifact.
 
 1. Verify the current runner, boot guard, Tunnel and loopback proxy are healthy. Install the reviewed `deploy/runner.locations.conf` in the existing loopback server, test Nginx, then reload it. Keep a backup. Confirm the schedules and scores routes reach the runner before enabling polling.
 2. Create `/etc/pi-release` owned by root, mode 0700. Install the reviewed `deploy/release.py` and the already installed private cutover library as `release.py` and `host.py`, respectively, owned by root, mode 0600. The library provides the original isolation checks, credential allowlist, health probes and atomic boot pin writes. Do not invoke its one-time switch command.
@@ -25,9 +25,9 @@ Keep the timer disabled and wait for any release to finish. Back up both install
 
 The host adapter owns each role's user, resource limits, credentials and socket permissions. `pair_settings` validates the current configuration before the release records an attempt. `create_pair` creates and inspects both stopped containers and returns the runner and scores IDs only after isolation checks pass. `score_guard` requires the exact read-only socket volume, preserves runner-only rollback, and recovers only the pinned scores ID after the runner passes its boot checks. A missing or failed scores process must not block Chat recovery.
 
-Store the single-line Statpad key using hidden input in `/etc/pi-release/statpad` (root-owned, mode 0600). Only the Go container receives it, via standard input to Docker. Never include it in Actions, the runner or a command line.
+Provision the single-line Statpad key through the private adapter's root-only credential file. Only the Go container receives it, via standard input to Docker. Never include it in Actions, the runner or a command line.
 
-Start one authorized release before enabling the timer. Each release shares a private 1 MiB memory-backed volume between its scores process and its runner. The runner can connect but cannot write files there. The boot guard checks the runner pin and its one read-only mount before starting the corresponding scores container. Docker retries a crashed Go process up to five times; its limits are 64 MiB and 0.25 CPU. The runner keeps its 256 MiB and 0.75 CPU limits. Both use read-only root filesystems. Scores publish no port and use US Eastern time for the NBA/NFL schedule day.
+Start one authorized release before enabling the timer. Each release shares a private memory-backed volume between its scores process and its runner. The runner can connect but cannot write files there. Both containers have CPU and memory limits and read-only root filesystems. Scores publish no port. If the previous scores container is missing, the next release can restore scores, but a conflicting replacement blocks cutover.
 
 The release checks `/ready` over the socket from the new runner without spending provider credits. This verifies connectivity, not the key. After cutover, sign in and check `/api/scores` for both leagues' states and timestamps, then check Chat and Today. A provider outage should leave Chat usable. On rollback the old scores process stays available with its original runner. For manual recovery of an older pair, use the previous guard's `SCORE_ID` to identify and start its stopped scores container as well. Runner-only guards have no such ID.
 

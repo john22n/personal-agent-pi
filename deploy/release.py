@@ -136,13 +136,8 @@ def switch(host, sha, images):
     require(isinstance(managed, dict) and all(re.fullmatch('[a-f0-9]{64}', item)
             and re.fullmatch('sha256:[a-f0-9]{64}', digest)
             for item, digest in managed.items()), 'Invalid release inventory')
-    previous_scores = guard.get('SCORE_ID')
-    if previous_scores:
-        require(previous_scores in managed and previous_scores != old, 'Unknown previous scores container')
-        previous = host.inspect(previous_scores)
-        require(previous['Image'] == managed[previous_scores] and
-                previous['Name'] == '/' + guard['PROJECT'] + '-scores-1', 'Previous scores container changed')
-    settings = host.pair_settings(project, current, ROOT / 'statpad')
+    previous_scores = host.previous_scores(guard, managed)
+    settings = host.pair_settings(project, current)
     host.write(STATE / 'attempt', sha.encode())
     cid, scores = host.create_pair(project, images, settings)
     candidates = {cid: images['runner'], scores: images['scores']}
@@ -293,8 +288,8 @@ def main():
             info, = json.loads(host.docker('image', 'inspect', image))
             cfg = info['Config']
             require(info['Id'] == image and cfg['Labels']['org.opencontainers.image.revision'] == sha
-                    and cfg['Labels']['org.opencontainers.image.role'] == role
-                    and cfg['User'] == host.ROLES[role].user and not cfg.get('Volumes'), 'Image mismatch')
+                    and cfg['Labels']['org.opencontainers.image.role'] == role, 'Image mismatch')
+            host.check_image(role, cfg)
             images[role] = image
         switch(host, sha, images)
 
