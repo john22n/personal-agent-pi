@@ -12,4 +12,5 @@
 @media (max-width: 740px) {
   .memory section { margin-bottom: 0; }
   .memory .heading { flex-wrap: wrap; }
+  .memory .empty { padding-block: 16px; }
 }

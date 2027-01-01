@@ -403,42 +403,66 @@ test('Chat requires owner access, same-origin mutations and explicit activation'
   }))).status, 503);
 });
 
-test('Memory shares explicit changes across devices and rejects stale retries even after forget', async t => {
+test('Memory replays a lost reply across restart with current active preferences and rejects distinct stale commands', async t => {
   const device = await setup(t);
   const first = await ownerClient(device, '/memory');
   const second = await ownerClient(device, '/memory');
   const id = crypto.randomUUID();
-  const add = { action: 'add', id, revision: 0, text: '  Use lists  ' };
+  const add = { commandId: crypto.randomUUID(), action: 'add', id, revision: 0, text: '  Use lists  ' };
   const saved = { revision: 1, preferences: [{ id, text: 'Use lists' }] };
   assert.deepEqual(await first(add), saved);
   await device.restart();
+  assert.deepEqual(await first(add), saved);
   assert.deepEqual(await second(), saved);
-  const edit = { action: 'edit', id, revision: 1, text: 'Use tables' };
+  const edit = { commandId: crypto.randomUUID(), action: 'edit', id, revision: 1, text: 'Use tables' };
   const edited = { revision: 2, preferences: [{ id, text: 'Use tables' }] };
   assert.deepEqual(await second(edit), edited);
-  assert.deepEqual(await first({ ...add, id: crypto.randomUUID(), revision: 1 }, 409), edited);
+  assert.deepEqual(await first({ ...add, commandId: crypto.randomUUID(), id: crypto.randomUUID(), revision: 1 }, 409), edited);
   await device.restart();
   assert.deepEqual(await first(), edited);
-  const forget = { action: 'forget', id, revision: 2 };
+  assert.deepEqual(await first(add), edited);
+  const forget = { commandId: crypto.randomUUID(), action: 'forget', id, revision: 2 };
   const empty = { revision: 3, preferences: [] };
   assert.deepEqual(await first(forget), empty);
   await device.restart();
-  for (const retry of [add, edit, forget]) assert.deepEqual(await second(retry, 409), empty);
+  for (const retry of [add, edit, forget]) {
+    assert.deepEqual(await second(retry), empty);
+    assert.deepEqual(await second({ ...retry, commandId: crypto.randomUUID() }, 409), empty);
+  }
   assert.deepEqual(await second(), empty);
 });
 
 test('Memory rejects ambiguous or invalid changes without writing', async t => {
   const save = await ownerClient(await setup(t), '/memory');
   const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
-  const add = { id, action: 'add', revision: 0, text: 'Use lists' };
+  const add = { commandId: crypto.randomUUID(), id, action: 'add', revision: 0, text: 'Use lists' };
   for (const fields of [{ id: id.toUpperCase() }, { id: id.replace('4', '5') }, { action: 'edit' },
     { action: 'replace' }, { extra: true }, { text: '   ' }, { text: null }, { text: 'x'.repeat(501) },
-    { revision: -1 }, { revision: 0.5 }, { revision: undefined }]) await save({ ...add, ...fields }, 400);
+    { commandId: undefined }, { commandId: 'bad' }, { commandId: id.toUpperCase() },
+    { commandId: id.replace('4', '5') }, { revision: -1 }, { revision: 0.5 },
+    { revision: undefined }]) await save({ ...add, ...fields }, 400);
   const saved = await save(add);
   await save({ ...add, revision: 1 }, 400);
   await save({ ...add, action: 'forget', revision: 1 }, 400);
-  await save({ action: 'forget', id: crypto.randomUUID(), revision: 1 }, 400);
+  await save({ commandId: crypto.randomUUID(), action: 'forget', id: crypto.randomUUID(), revision: 1 }, 400);
   assert.deepEqual(await save(), saved);
+});
+
+test('Memory binds retained command IDs to canonical payloads across restart', async t => {
+  const device = await setup(t);
+  const save = await ownerClient(device, '/memory');
+  const add = { commandId: crypto.randomUUID(), action: 'add', id: crypto.randomUUID(), revision: 0, text: ' Use lists ' };
+  const saved = await save(add);
+  await device.restart();
+  assert.deepEqual(await save({ text: 'Use lists', revision: 0, id: add.id, action: 'add', commandId: add.commandId }), saved);
+  for (const fields of [{ text: 'Use tables' }, { revision: 1 }, { id: crypto.randomUUID() }, { action: 'edit' }]) {
+    await save({ ...add, ...fields }, 400);
+  }
+  const empty = await save({ commandId: crypto.randomUUID(), action: 'forget', id: add.id, revision: 1 });
+  await device.restart();
+  await save({ ...add, text: 'Use tables' }, 400);
+  assert.deepEqual(await save(add), empty);
+  assert.deepEqual(await save(), empty);
 });
 
 test('Memory allows 100 preferences and still supports edit and forget at capacity', async t => {
@@ -446,14 +470,16 @@ test('Memory allows 100 preferences and still supports edit and forget at capaci
   const save = await ownerClient(device, '/memory');
   const text = 'x'.repeat(500);
   const preferences = Array.from({ length: 100 }, () => ({ id: crypto.randomUUID(), text }));
-  for (const [revision, item] of preferences.entries()) {
-    await save({ action: 'add', revision, id: item.id, text: ` ${text} ` });
-  }
-  await save({ action: 'add', revision: 100, id: crypto.randomUUID(), text }, 400);
+  const commands = preferences.map((item, revision) => ({ commandId: crypto.randomUUID(), action: 'add', revision, id: item.id, text: ` ${text} ` }));
+  for (const command of commands) await save(command);
+  await save({ commandId: crypto.randomUUID(), action: 'add', revision: 100, id: crypto.randomUUID(), text }, 400);
   await device.restart();
   assert.deepEqual(await save(), { revision: 100, preferences });
-  await save({ action: 'edit', revision: 100, id: preferences[1].id, text: 'Updated' });
-  const latest = await save({ action: 'forget', revision: 101, id: preferences[0].id });
+  assert.deepEqual(await save(commands[0], 409), { revision: 100, preferences });
+  assert.deepEqual(await save(commands[84]), { revision: 100, preferences });
+  assert.deepEqual(await save(commands[83], 409), { revision: 100, preferences });
+  await save({ commandId: crypto.randomUUID(), action: 'edit', revision: 100, id: preferences[1].id, text: 'Updated' });
+  const latest = await save({ commandId: crypto.randomUUID(), action: 'forget', revision: 101, id: preferences[0].id });
   assert.deepEqual(latest, { revision: 102, preferences: [{ ...preferences[1], text: 'Updated' }, ...preferences.slice(2)] });
 });
 

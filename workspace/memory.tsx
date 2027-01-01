@@ -4,7 +4,7 @@ import { Bookmark, Pencil, Plus, Trash2 } from 'lucide-react';
 import type { Memory } from '../src/memory.ts';
 import './memory.css';
 
-type Draft = { action: 'add' | 'edit' | 'forget'; id: string; text: string; revision: number };
+type Draft = { commandId: string; action: 'add' | 'edit' | 'forget'; id: string; text: string; revision: number };
 const retention = 'Forgetting removes the preference from active Memory. It doesn’t erase earlier conversations or copies already held by providers.';
 
 export function MemoryPage({ refreshId, denied }: { refreshId: number; denied: (response: Response) => boolean }) {
@@ -52,7 +52,7 @@ export function MemoryPage({ refreshId, denied }: { refreshId: number; denied: (
     if (!draft && document.activeElement instanceof HTMLElement) opener.current = document.activeElement;
     setNotice('');
     setError('');
-    setDraft({ action, ...item, revision: memory.revision });
+    setDraft({ commandId: crypto.randomUUID(), action, ...item, revision: memory.revision });
   }
 
   async function save() {
@@ -60,9 +60,9 @@ export function MemoryPage({ refreshId, denied }: { refreshId: number; denied: (
     setSaving(true);
     setError('');
     try {
-      const { action, id, revision, text } = draft;
+      const { action, id, revision, text, commandId } = draft;
       const response = await fetch('/api/memory', { method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(15000),
-        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, id, revision, text: forgetting ? undefined : text.trim() }) });
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ commandId, action, id, revision, text: forgetting ? undefined : text.trim() }) });
       if (denied(response)) return;
       if (response.status === 400) return setError('Check the preference and refresh Memory before trying again.');
       if (!response.ok && response.status !== 409) throw Error();
@@ -70,7 +70,8 @@ export function MemoryPage({ refreshId, denied }: { refreshId: number; denied: (
       accept(next);
       if (response.status === 409) return;
       setDraft(undefined);
-      setNotice(forgetting ? 'Preference forgotten.' : action === 'add' ? 'Preference saved.' : 'Preference updated.');
+      setNotice(next.revision > revision + 1 ? 'Change confirmed. Memory has changed again since then.'
+        : forgetting ? 'Preference forgotten.' : action === 'add' ? 'Preference saved.' : 'Preference updated.');
     } catch {
       setError('Could not confirm the change. Retry to check the saved version.');
     } finally { setSaving(false); }
@@ -104,14 +105,14 @@ export function MemoryPage({ refreshId, denied }: { refreshId: number; denied: (
         <Dialog.Title>{forgetting ? 'Forget this preference?' : draft.action === 'edit' ? 'Edit preference' : 'Add preference'}</Dialog.Title>
         <form onSubmit={event => { event.preventDefault(); void save(); }}><fieldset disabled={saving}>
           {forgetting ? <><strong>{draft.text}</strong><p>{retention}</p></> : <label>Preference
-            <textarea required maxLength={500} rows={4} value={draft.text} onChange={event => setDraft({ ...draft, text: event.target.value })}/>
+            <textarea required maxLength={500} rows={4} value={draft.text} onChange={event => setDraft({ ...draft, commandId: crypto.randomUUID(), text: event.target.value })}/>
             <small>{draft.text.length} / 500</small></label>}
           {error && <p role="alert">{error}</p>}
           {stale && <div className="conflict" role="alert">Memory changed on another device or during a previous save.
             {current ? <p>Saved now: {current.text}</p> : draft.action !== 'add' && <p>This preference was forgotten.</p>}
-            {draft.action === 'add' ? !current && !full && <button type="button" onClick={() => setDraft({ ...draft, revision: memory.revision })}>Review my addition</button>
+            {draft.action === 'add' ? !current && !full && <button type="button" onClick={() => setDraft({ ...draft, commandId: crypto.randomUUID(), revision: memory.revision })}>Review my addition</button>
               : current && <><button type="button" onClick={() => start(draft.action, current)}>Load saved version</button>
-                {!forgetting && <button type="button" onClick={() => setDraft({ ...draft, revision: memory.revision })}>Keep my draft for review</button>}</>}
+                {!forgetting && <button type="button" onClick={() => setDraft({ ...draft, commandId: crypto.randomUUID(), revision: memory.revision })}>Keep my draft for review</button>}</>}
           </div>}
           <footer><Dialog.Close type="button">Cancel</Dialog.Close>
             {!stale && <button className="primary" disabled={!draft.text.trim()}>{saving ? 'Saving…' : forgetting ? 'Forget preference' : 'Save preference'}</button>}

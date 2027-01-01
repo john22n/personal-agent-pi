@@ -16,6 +16,8 @@ Each save carries a UUID `commandId`. Retry an uncertain save with the same ID a
 
 Use More → Memory to add, edit or forget explicit preferences across devices. Only the signed owner can access `/api/memory`. Each change checks the revision of the entire preference list, so another device’s changes require review before saving. The list holds up to 100 preferences of 500 characters each. Chat does not infer preferences or send this list to a provider.
 
+Each Memory change requires a UUID `commandId`. Retry an uncertain save with the same ID and canonical payload (action, preference ID, list revision and trimmed text). The last 16 successful receipts are committed atomically with Memory and contain only the command ID, payload digest and committed revision, never preference text. A matching recent retry is acknowledged before revision checks, including after restart, and returns current active Memory rather than historical text. Reusing a retained ID with changed input fails. Evicted retries and distinct commands still face the list revision check. The browser retains the command ID for unchanged retries and creates a new one when the draft text or revision changes.
+
 Forgetting removes a preference from active retrieval. It does not erase historical storage, earlier transcripts or copies already held by a provider.
 
 ## Interactive Chat
