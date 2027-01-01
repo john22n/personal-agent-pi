@@ -56,6 +56,66 @@ export async function readSchedules(harness: Harness, page = 0): Promise<Schedul
   return { records, deliveries: archived.deliveries, pages };
 }
 
+/**
+ * Starts are caller-supplied owner-local boundaries in epoch milliseconds, inclusive through now.
+ * Retries are consumed attempts beyond the first, not additional logical jobs or future attempts.
+ * Partial outcome totals are lower bounds; pending/unresolved come from all bounded live rules.
+ * This reader neither migrates nor prunes existing persisted history.
+ */
+export async function readJobMetrics(harness: Harness, todayStart: number, windowStart: number, now: number) {
+  const { records, deliveries, pages = 0, tasks } = await harness.snapshot(schedules, context) ?? schedules.definition.initial();
+  const today = { delivered: 0, failed: 0, retries: 0, pending: 0 };
+  const last7Days = { delivered: 0, failed: 0, retries: 0, pending: 0 };
+  // Pages are ordered by settlement, not due time: old backlog can settle after newer jobs.
+  // Never infer complete coverage from an old date, or scan an unbounded history.
+  const pageLimit = 16;
+  let partial = pages > pageLimit;
+  const results = [...deliveries];
+  for (let page = pages; page > Math.max(0, pages - pageLimit); page--) {
+    const archived = await harness.snapshot(history, String(page), context);
+    if (archived) results.push(...archived.deliveries);
+    else partial = true;
+  }
+  let unresolved = 0;
+  for (const delivery of results) {
+    if (delivery.due > now) continue;
+    for (const [start, counts] of [[todayStart, today], [windowStart, last7Days]] as const) {
+      if (delivery.due < start) continue;
+      counts.retries += Math.max(0, delivery.attempts - 1);
+      if (delivery.status !== 'retry') counts[delivery.status]++;
+    }
+  }
+  for (const rule of records) {
+    if (rule.cancelled || rule.next === null || rule.next > now) continue;
+    const active = tasks[rule.id];
+    if (active?.due !== undefined && active.due >= rule.next && active.due <= now) {
+      const prior = deliveries.find(d => d.id === `${rule.id}:${rule.revision}:${active.due}`);
+      // An attempt is consumed before source reads, even if it crashes before a delivery update.
+      const retries = Math.max(0, active.attempts - Math.max(1, prior?.attempts ?? 0));
+      if (active.due >= todayStart) today.retries += retries;
+      if (active.due >= windowStart) last7Days.retries += retries;
+    }
+    const first = rule.next;
+    const latest = occurrence({ ...rule, kind: 'brief' }, first, now).due;
+    // A started brief keeps its logical due time until the runner settles or supersedes it.
+    const pendingDue = active?.due !== undefined && active.due >= first ? active.due
+      : deliveries.find(d => d.scheduleId === rule.id && d.status === 'retry')?.due ?? latest;
+    const pendingSince = (start: number) => {
+      if (!rule.daily || rule.kind === 'brief') return pendingDue >= start && pendingDue <= now ? 1 : 0;
+      const from = Math.max(first, start);
+      if (from > latest) return 0;
+      let day = Temporal.PlainDate.from(localDay(from, rule.zone));
+      if (resolveTime(day.toString(), rule.time, rule.zone) < from) day = day.add({ days: 1 });
+      // Calendar arithmetic counts even years of reminder backlog without enumerating days.
+      return Math.max(0, day.until(Temporal.PlainDate.from(localDay(latest, rule.zone))).days + 1);
+    };
+    unresolved += pendingSince(first);
+    today.pending += pendingSince(todayStart);
+    last7Days.pending += pendingSince(windowStart);
+  }
+  return { today, last7Days, unresolved, partial };
+}
+
 const done = { status: 'terminal', outcome: { status: 'completed', result: null } } as const;
 type ReadChat = () => Promise<{ runs: { decision?: { id: string; title: string } }[] }>;
 

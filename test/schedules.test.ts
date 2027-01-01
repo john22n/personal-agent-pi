@@ -4,13 +4,13 @@ import { request } from 'node:http';
 import test, { type TestContext } from 'node:test';
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
 import { createModels } from '@earendil-works/pi-ai/models';
-import { createRegistry, Harness } from '@earendil-works/pi-durable';
+import { createRegistry, defineDoc, defineDocFamily, Harness } from '@earendil-works/pi-durable';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { authFromEnv } from '../src/access.ts';
 import { connect } from '../src/remote.ts';
 import { startRunner } from '../src/runner.ts';
-import { readSchedules, saveSchedule, scheduleExtension } from '../src/schedules.ts';
-import type { Rule } from '../src/schedule-types.ts';
+import { readJobMetrics, readSchedules, saveSchedule, scheduleExtension } from '../src/schedules.ts';
+import type { Delivery, Rule, Schedules } from '../src/schedule-types.ts';
 import { resolveTime } from '../src/schedule-time.ts';
 import { saveWorkspace } from '../src/workspace.ts';
 import { startStorage } from './backend.ts';
@@ -47,6 +47,193 @@ async function setup(t: TestContext, readChat: Parameters<typeof scheduleExtensi
   }
   return { harness: await open(due - 60000), open };
 }
+
+// Pre-metrics durable documents must remain readable without a migration or a rewrite.
+async function seedJobHistory(harness: Harness, value: Schedules, pages: Delivery[][] = []) {
+  const persisted = defineDoc<Schedules & { tasks: Record<string, never> }>({
+    kind: 'owner.schedules', version: 1, scope: 'session',
+    initial: () => ({ records: [], deliveries: [], tasks: {} }),
+    checkpointWhen: () => true,
+  });
+  const archived = defineDocFamily<{ deliveries: Delivery[] }, null>({
+    kind: 'owner.schedules.history', version: 1, scope: 'session', family: true,
+    initial: () => ({ deliveries: [] }),
+    checkpointWhen: () => true,
+  });
+  await harness.commit(async tx => {
+    Object.assign(await tx.doc(persisted), value);
+    for (let i = 0; i < pages.length; i++) {
+      (await tx.doc(archived, String(i + 1), null)).deliveries = pages[i];
+    }
+  }, context);
+}
+
+function job(due: number, status: Delivery['status'], attempts = 1): Delivery {
+  return {
+    id: crypto.randomUUID(), scheduleId: crypto.randomUUID(), title: 'Synthetic job',
+    kind: 'reminder', zone: 'UTC', due, attempts, status, late: true, missed: 0,
+    ...(status === 'delivered' && { deliveredAt: due + 86400000 }),
+  };
+}
+
+test('job metrics preserve legacy history and separate asymmetric logical outcomes from retries by due time', async t => {
+  const { harness } = await setup(t);
+  const todayStart = Date.parse('2027-03-13T00:00Z');
+  const windowStart = Date.parse('2027-03-07T00:00Z');
+  const archived = [
+    job(windowStart - 1, 'delivered', 3), job(windowStart, 'delivered', 2),
+    job(todayStart - 1, 'failed', 3), job(todayStart, 'delivered'),
+  ];
+  const current = [job(due, 'failed', 2), job(due, 'delivered', 3), job(due + 1, 'delivered', 3)];
+  await seedJobHistory(harness, { records: [], deliveries: current, pages: 1 }, [archived]);
+  assert.deepEqual(await readJobMetrics(harness, todayStart, windowStart, due), {
+    today: { delivered: 2, failed: 1, retries: 3, pending: 0 },
+    last7Days: { delivered: 3, failed: 2, retries: 6, pending: 0 },
+    unresolved: 0, partial: false,
+  });
+  assert.deepEqual((await readSchedules(harness)).deliveries, current);
+  assert.deepEqual((await readSchedules(harness, 1)).deliveries, archived);
+});
+
+test('job metrics bound history reads and mark partial without assuming settlement order is due order', async t => {
+  const { harness } = await setup(t);
+  const omitted = [job(due, 'failed', 3)];
+  const pages = [omitted, ...Array.from({ length: 15 }, () => [job(due, 'delivered')]),
+    [job(due - 30 * 86400000, 'delivered', 3)]];
+  const old = command({ date: '2027-03-01' });
+  await seedJobHistory(harness, {
+    records: [{ ...old.record, next: old.next, cancelled: false }],
+    deliveries: [job(due, 'failed', 2)], pages: 17,
+  }, pages);
+  assert.deepEqual(await readJobMetrics(harness, due, due - 6 * 86400000, due), {
+    today: { delivered: 15, failed: 1, retries: 1, pending: 0 },
+    last7Days: { delivered: 15, failed: 1, retries: 1, pending: 0 },
+    unresolved: 1, partial: true,
+  });
+  assert.deepEqual((await readSchedules(harness, 1)).deliveries, omitted);
+});
+
+test('job metrics mark missing legacy history partial instead of claiming complete zero outcomes', async t => {
+  const { harness } = await setup(t);
+  await seedJobHistory(harness, { records: [], deliveries: [], pages: 3 }, [[job(due, 'delivered')]]);
+  assert.deepEqual(await readJobMetrics(harness, due, due - 6 * 86400000, due), {
+    today: { delivered: 1, failed: 0, retries: 0, pending: 0 },
+    last7Days: { delivered: 1, failed: 0, retries: 0, pending: 0 },
+    unresolved: 0, partial: true,
+  });
+});
+
+test('job metrics return complete zeros before schedules have been persisted', async t => {
+  const { harness } = await setup(t);
+  assert.deepEqual(await readJobMetrics(harness, due, due - 6 * 86400000, due), {
+    today: { delivered: 0, failed: 0, retries: 0, pending: 0 },
+    last7Days: { delivered: 0, failed: 0, retries: 0, pending: 0 },
+    unresolved: 0, partial: false,
+  });
+});
+
+test('job metrics include old unresolved work and count daily reminder backlog but coalesce briefs across DST', async t => {
+  const { harness } = await setup(t);
+  const reminder = command({ date: '2027-03-06', daily: true });
+  const brief = command({ date: '2027-03-01', daily: true, kind: 'brief' });
+  const old = command({ date: '2027-03-01' });
+  const future = command({ date: '2027-03-16' });
+  await seedJobHistory(harness, {
+    records: [reminder, brief, old, future].map(input => ({ ...input.record, next: input.next, cancelled: false }))
+      .concat([{ ...old.record, id: crypto.randomUUID(), next: old.next, cancelled: true }]),
+    deliveries: [],
+  });
+  assert.deepEqual(await readJobMetrics(harness, Date.parse('2027-03-15T04:00Z'),
+    Date.parse('2027-03-09T14:00Z'), Date.parse('2027-03-15T13:00Z')), {
+    today: { delivered: 0, failed: 0, retries: 0, pending: 2 },
+    last7Days: { delivered: 0, failed: 0, retries: 0, pending: 8 },
+    unresolved: 12, partial: false,
+  });
+});
+
+test('job metrics keep an outstanding brief retry in its original due period across a long outage', async t => {
+  const { harness } = await setup(t);
+  const brief = command({ date: '2027-03-01', daily: true, kind: 'brief' });
+  const retry = { ...job(brief.next, 'retry', 2), scheduleId: brief.record.id, kind: 'brief' as const,
+    retryAt: brief.next + 60000 };
+  await seedJobHistory(harness, {
+    records: [{ ...brief.record, next: brief.next, cancelled: false }], deliveries: [retry],
+  });
+  assert.deepEqual(await readJobMetrics(harness, due, due - 6 * 86400000, due), {
+    today: { delivered: 0, failed: 0, retries: 0, pending: 0 },
+    last7Days: { delivered: 0, failed: 0, retries: 0, pending: 0 },
+    unresolved: 1, partial: false,
+  });
+});
+
+test('job metrics count due pending work inclusively without counting future schedules', async t => {
+  const { harness } = await setup(t);
+  await saveSchedule(harness, command());
+  await saveSchedule(harness, command());
+  await saveSchedule(harness, command({ date: '2027-03-14' }));
+  assert.deepEqual(await readJobMetrics(harness, due, due - 6 * 86400000, due), {
+    today: { delivered: 0, failed: 0, retries: 0, pending: 2 },
+    last7Days: { delivered: 0, failed: 0, retries: 0, pending: 2 },
+    unresolved: 2, partial: false,
+  });
+  assert.deepEqual(await readJobMetrics(harness, due + 1, due - 6 * 86400000, due), {
+    today: { delivered: 0, failed: 0, retries: 0, pending: 0 },
+    last7Days: { delivered: 0, failed: 0, retries: 0, pending: 2 },
+    unresolved: 2, partial: false,
+  });
+});
+
+test('job metrics count a reserved retry while in flight and one logical success after it settles', async t => {
+  const started = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<{ runs: [] }>();
+  let attempts = 0;
+  const { harness, open } = await setup(t, () => {
+    if (++attempts === 1) throw new Error('Unavailable');
+    started.resolve();
+    return finish.promise;
+  });
+  await saveSchedule(harness, command({ kind: 'brief', daily: true }));
+  const first = await open(due);
+  await t.waitFor(async () => assert.equal((await readSchedules(first)).deliveries[0]?.status, 'retry'));
+  const retryAt = (await readSchedules(first)).deliveries[0].retryAt!;
+  const second = await open(retryAt);
+  await started.promise;
+  try {
+    assert.deepEqual(await readJobMetrics(second, due + 1, due, retryAt), {
+      today: { delivered: 0, failed: 0, retries: 0, pending: 0 },
+      last7Days: { delivered: 0, failed: 0, retries: 1, pending: 1 },
+      unresolved: 1, partial: false,
+    });
+  } finally {
+    finish.resolve({ runs: [] });
+  }
+  await t.waitFor(async () => assert.equal((await readSchedules(second)).deliveries[0]?.status, 'delivered'));
+  assert.deepEqual(await readJobMetrics(second, due + 1, due, retryAt), {
+    today: { delivered: 0, failed: 0, retries: 0, pending: 0 },
+    last7Days: { delivered: 1, failed: 0, retries: 1, pending: 0 },
+    unresolved: 0, partial: false,
+  });
+});
+
+test('job metrics do not recount archived retry attempts when a recurring brief becomes due again', async t => {
+  const { harness, open } = await setup(t, async () => { throw new Error('Unavailable'); });
+  await saveSchedule(harness, command({ kind: 'brief', daily: true }));
+  let current = harness;
+  let now = due;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    current = await open(now);
+    await t.waitFor(async () => assert.equal((await readSchedules(current)).deliveries[0]?.attempts, attempt));
+    now = (await readSchedules(current)).deliveries[0].retryAt ?? now;
+  }
+  const { records, deliveries } = await readSchedules(current);
+  await seedJobHistory(current, { records, deliveries: [], pages: 1 }, [deliveries]);
+  const next = Date.parse('2027-03-14T13:00Z');
+  assert.deepEqual(await readJobMetrics(current, next, due, next), {
+    today: { delivered: 0, failed: 0, retries: 0, pending: 1 },
+    last7Days: { delivered: 0, failed: 1, retries: 2, pending: 1 },
+    unresolved: 1, partial: false,
+  });
+});
 
 test('overlapping saves and restart retries return one receipt; distinct reminders both survive downtime', async t => {
   const { harness, open } = await setup(t);
@@ -207,6 +394,11 @@ test('brief generation retries one occurrence across restarts and stops after at
     assert.equal(result.id, id);
     assert.equal(result.status, n < 3 ? 'retry' : 'failed');
     assert.equal(result.deliveredAt, undefined);
+    assert.deepEqual(await readJobMetrics(reopened, due + 1, due, now), {
+      today: { delivered: 0, failed: 0, retries: 0, pending: 0 },
+      last7Days: { delivered: 0, failed: n === 3 ? 1 : 0, retries: n - 1, pending: n < 3 ? 1 : 0 },
+      unresolved: n < 3 ? 1 : 0, partial: false,
+    });
     if (n < 3) {
       assert.ok(result.retryAt && result.retryAt > now);
       now = result.retryAt;
