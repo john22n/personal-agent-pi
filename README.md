@@ -6,7 +6,9 @@ See [Extending the assistant](docs/extensions.md) for the proposed path from thi
 
 The runner verifies [Cloudflare Access browser identities](docs/cloudflare.md#owner-browser-access) locally with signed test assertions. Cloudflare handles passkey sign-in. Real-device verification requires a separately approved private check.
 
-Run `npm run build:verify` after installing dependencies to stage the verification page in `public/` before building the image. This replaces `public/index.html`. Use the browser-mode runner behind the documented same-origin proxy: the page calls `/api/requests` and sends sign-out to Cloudflare Access. It has no standalone login or embedded credentials. Create a synthetic request on one device, enter its code on the other and compare the submission numbers. The code identifies the request and grants no access by itself.
+Run `npm run build` to stage Today, Workspace and More in `public/` before building the image. Use the browser-mode runner with the matching same-origin proxy configuration. `/api/workspace` reads and updates a Pi session document (512 KiB total, 16 KiB per command) without a model call. Dates follow the device calendar. Switch views, refocus the window or choose Refresh to see changes from another device. On a conflict, compare the saved version with your draft before choosing one. Closing a project leaves its tasks intact. Reference links open only on request. The optional score strip can go between the header and main content; the Today grid collapses to one column on mobile. Chat, scores and reminder delivery are separate work.
+
+For the standalone verification page instead, run `npm run build:verify`. This replaces `public/index.html`. The page calls `/api/requests` and sends sign-out to Cloudflare Access. It has no standalone login or embedded credentials. Create a synthetic request on one device, enter its code on the other and compare the submission numbers. The code identifies the request and grants no access by itself.
 
 ## Run the checks
 
@@ -14,6 +16,7 @@ Use the exact Node version in `.node-version` (26.15.1) and npm. The checks need
 
 ```sh
 npm ci --ignore-scripts
+npm run build
 npm run check
 npm run benchmark
 docker build -t pi-local .
