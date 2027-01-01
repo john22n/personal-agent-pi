@@ -4,6 +4,10 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
+import { createModels } from '@earendil-works/pi-ai/models';
+import { fauxAssistantMessage, fauxProvider, fauxToolCall } from '@earendil-works/pi-ai/providers/faux';
+import { createRegistry, defineExtension, defineSignal, defineTool, Harness, hook, ToolTask } from '@earendil-works/pi-durable';
+import { bool, obj, str } from '@earendil-works/pi-schema';
 import { startStorage } from './backend.ts';
 import { connect } from '../src/remote.ts';
 import { proxy } from './proxy.ts';
@@ -14,6 +18,63 @@ const apiToken = crypto.randomUUID();
 const auth = { mode: 'bearer', apiToken } as const;
 const headers = { authorization: `Bearer ${apiToken}` };
 const post = { method: 'POST', headers, body: JSON.stringify({ requestId: 'demo-1' }) };
+
+test('a parked Pi tool survives a fresh registry and only runs on approval', { timeout: 15000 }, async (t) => {
+  const db = await startStorage(':memory:', storageToken);
+  t.after(db.close);
+  const decision = defineSignal({ name: 'demo.decision', version: 1, schema: obj({ allow: bool() }) });
+  const drafts: string[] = [];
+  async function open() {
+    const registry = createRegistry();
+    registry.install(defineExtension({
+      name: 'demo',
+      tools: [defineTool({
+        name: 'draft', description: 'Record a sample draft', parameters: obj({ title: str() }),
+        async execute({ title }) {
+          drafts.push(title);
+          return { output: [{ type: 'text', text: 'Recorded' }] };
+        },
+      })],
+      hooks: [hook(ToolTask, {
+        async beforeTool(call, api, ctx) {
+          const key = JSON.stringify(call.arguments);
+          const answer = await api.readSignal(decision, key, ctx);
+          if (!answer) return { sleep: { signals: [decision.key(key)] } };
+          if (answer.kind !== 'value' || !answer.value.allow) return { block: 'Denied' };
+        },
+      })],
+    }));
+    const models = createModels();
+    const faux = fauxProvider();
+    models.setProvider(faux.provider);
+    const storage = await connect(db.url, storageToken, {});
+    const harness = await Harness.open(storage, { models, registry }, context);
+    const root = await harness.root(context, { agent: { model: { provider: 'faux', modelId: 'faux-1' } } });
+    return { harness, root, storage, faux };
+  }
+  let app = await open();
+  t.after(() => app.harness.close(context));
+  for (const allow of [false, true]) {
+    const args = { title: 'Trip notes' };
+    const input = { type: 'input', content: 'Draft trip notes', requestId: crypto.randomUUID() } as const;
+    app.faux.setResponses([fauxAssistantMessage(fauxToolCall('draft', args), { stopReason: 'toolUse' })]);
+    const original = await app.root.submit(input, context);
+    const sleeping = async () => (await app.storage.scanTasks({ status: 'sleeping' }, 1, undefined, context)).items[0];
+    await t.waitFor(async () => assert.ok(await sleeping()));
+    await app.harness.close(context);
+    app = await open();
+    const parked = await sleeping();
+    assert.ok(parked);
+    assert.deepEqual(drafts, []);
+    app.faux.setResponses([fauxAssistantMessage('Finished')]);
+    app.harness.resume();
+    const retry = await app.root.submit(input, context);
+    assert.equal(retry.id, original.id);
+    assert.equal(await app.harness.signal(parked.id, decision, JSON.stringify(args), { allow }, context), 'delivered');
+    assert.equal((await retry.wait(context)).status, 'done');
+    assert.deepEqual(drafts, allow ? ['Trip notes'] : []);
+  }
+});
 
 async function runner(t: TestContext, url: string) {
   const child = spawn(process.execPath, ['src/runner.ts'], {
