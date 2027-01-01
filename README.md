@@ -6,11 +6,17 @@ See [Extending the assistant](docs/extensions.md) for the Pi extension boundarie
 
 The runner verifies [Cloudflare Access browser identities](docs/cloudflare.md#owner-browser-access) locally with signed test assertions. Cloudflare handles passkey sign-in. Real-device verification requires a separately approved private check.
 
-Run `npm run build` to stage Chat, Today, Workspace and More in `public/` before building the image. Use the browser-mode runner with the matching same-origin proxy configuration. `/api/workspace` reads and updates a Pi session document (512 KiB total, 16 KiB per command) without a model call. Dates follow the device calendar. Switch views, refocus the window or choose Refresh to see changes from another device. On a conflict, compare the saved version with your draft before choosing one. Editing, completing or archiving a project preserves its tasks and their IDs for future references. Reference links open only on request. There are no reminders yet.
+Run `npm run build` to stage Chat, Today, Workspace and More in `public/` before building the image. Use the browser-mode runner with the matching same-origin proxy configuration. `/api/workspace` reads and updates a Pi session document (512 KiB total, 16 KiB per command) without a model call. Dates follow the device calendar. Switch views, refocus the window or choose Refresh to see changes from another device. On a conflict, compare the saved version with your draft before choosing one. Editing, completing or archiving a project preserves its tasks and their IDs for future references. Reference links open only on request.
 
 Each save carries a UUID `commandId`. Retry an uncertain save with the same ID and payload. The Pi session keeps the last 16 successful workspace receipts atomically with the edits. A matching retry returns the original result, even after a restart. Reusing a retained ID with different input fails. After eviction, the record revision still prevents duplicate writes; refresh to reconcile a conflict.
 
-`WorkspaceLayout` reserves a 32px row above the columns for an optional NBA/NFL score strip. Mobile stacks Today's progress above tasks. Chat shows Activity alongside the conversation or through a link on narrow screens. Scores are not implemented.
+## In-app schedules
+
+Use Today → Schedule or More → Schedules to create, edit or cancel a reminder or daily brief. The signed owner can also select Managing schedules in Chat, edit a proposal and confirm it. Reviewing status shares recent schedule titles, timing and delivery state with OpenAI. Neither tool sends brief contents or feed preferences. The direct editor and scheduled deliveries use no model.
+
+The editor previews the chosen IANA zone and UTC instant. Daily rules keep local time, moving to the first valid instant in a spring gap and firing just once at the earlier instant in a fall overlap. Pi wakes tasks with the browser closed. During runner downtime nothing executes. On recovery, missed briefs combine into one snapshot and overdue reminders catch up (up to 16 per rule). Delivery history reports late work, retries and failures. Brief generation gets three attempts, with one and two minutes between attempts.
+
+`/api/schedules` accepts up to 16 active schedules and 128 retained rules. Retry the same command ID and payload after an uncertain save. History retains 32 deliveries. Briefs snapshot up to ten due or overdue tasks and a pending Chat approval. Review the current decision in Chat. [Weather and NBA/NFL sources](docs/brief-feeds.md) default off. These are dated snapshots, separate from the future live ticker. Do not enable the experimental sports adapter without permission.
 
 ## Memory
 
@@ -22,7 +28,7 @@ Forgetting removes a preference from active retrieval. It does not erase histori
 
 ## Runtime skill catalog
 
-With Chat enabled, the signed owner can read `GET /api/skills` for the names, descriptions, versions and SHA-256 digests of the work, Memory and status guides. With Chat disabled the list is empty. Scheduling stays hidden until reminders are available. Listing skills does not call a model, activate instructions or grant tool access.
+With Chat enabled, the signed owner can read `GET /api/skills` for the names, descriptions, versions and SHA-256 digests of the work, Memory, scheduling and status guides. With Chat disabled the list is empty. Listing skills does not call a model, activate instructions or grant tool access.
 
 The runner image includes only the four named `runtime-skills/<name>/SKILL.md` files. Keep each package instruction-only. Use the existing frontmatter order, a JSON-quoted description and a quoted numeric `metadata.version` such as `"1.0.0"`. This restricted subset of the [Agent Skills format](https://agentskills.io/specification) excludes tool permissions and executable content. Keep development skills outside this tree.
 
@@ -30,7 +36,7 @@ The runner image includes only the four named `runtime-skills/<name>/SKILL.md` f
 
 Choose **Skills** or type `/` at the start of a word to select one or more guides for the next message. Enter toggles the first search result. Done or Escape returns to the draft. Activity shows the versions used. With guides selected, only a selection that includes Managing work can propose a task. Every proposal still needs approval. If a pending run’s package changes, Chat pauses until the original package is restored.
 
-`/api/chat` accepts a message and UUID with an optional ordered `skills` array of unique names, or a decision for a pending task. Retrying a message requires the original UUID, text and ordered selection. The browser refreshes the latest 20 Pi submissions and their Activity without triggering inference. Closing the tab does not cancel a run. Unsent drafts stay in memory only.
+`/api/chat` accepts a message and UUID with an optional ordered `skills` array of unique names, or a decision for a pending task or schedule. Retrying a message requires the original UUID, text and ordered selection. The browser refreshes the latest 20 Pi submissions and their Activity without triggering inference. Closing the tab does not cancel a run. Unsent drafts stay in memory only.
 
 Inference is off by default. Only an explicitly enabled browser runner (`CHAT_ENABLED=1` and a server-side `OPENAI_API_KEY`) can use GPT-5.4 mini through Pi's Responses adapter. Enabling it sends recent conversation content and tool results to OpenAI. The local tests substitute synthetic Responses events. No API key belongs in browser assets, storage, or logs. Background jobs are outside this interactive path and must use Workers AI.
 

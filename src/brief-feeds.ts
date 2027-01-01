@@ -1,5 +1,5 @@
 import { env } from 'node:process';
-import type { Feeds, Game, Preferences } from './schedule-types.ts';
+import { teams, type Feeds, type Game, type Preferences } from './schedule-types.ts';
 
 const paths = new Set([
   'https://geocoding-api.open-meteo.com/v1/search',
@@ -106,11 +106,6 @@ async function weather(city: string, zone: string, now: number): Promise<Feeds['
   if (high < low || !conditions[code]) throw new Error('Invalid weather');
   return { at, degrees: number(current.temperature_2m, -100, 70), high, low, conditions: conditions[code] };
 }
-
-const teams = {
-  nba: new Set('ATL BOS BKN CHA CHI CLE DAL DEN DET GS HOU IND LAC LAL MEM MIA MIL MIN NO NY OKC ORL PHI PHX POR SAC SA TOR UTAH WSH'.split(' ')),
-  nfl: new Set('ARI ATL BAL BUF CAR CHI CIN CLE DAL DEN DET GB HOU IND JAX KC LAC LAR LV MIA MIN NE NO NYG NYJ PHI PIT SEA SF TB TEN WSH'.split(' ')),
-};
 
 function text(value: unknown): string {
   if (typeof value !== 'string' || !value || value.length > 100) throw new Error('Invalid text');

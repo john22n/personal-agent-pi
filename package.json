@@ -9,7 +9,7 @@
     "build": "esbuild workspace/app.tsx --bundle --minify --outfile=public/assets/workspace.js && cp workspace/index.html public/index.html",
     "build:verify": "esbuild verification/app.tsx --bundle --minify --outfile=public/assets/verify.js && cp verification/index.html public/index.html",
     "check": "tsc && node --test test/*.test.ts && npm run test:worker",
-    "test:worker": "tsc -p worker && TEST_STORAGE=worker node --test test/access.test.ts test/chat-provider.test.ts test/conformance.test.ts test/runner.test.ts test/transport.test.ts test/worker.cases.ts",
+    "test:worker": "tsc -p worker && TEST_STORAGE=worker node --test test/access.test.ts test/chat-provider.test.ts test/conformance.test.ts test/runner.test.ts test/schedules.test.ts test/transport.test.ts test/worker.cases.ts",
     "benchmark": "node benchmark.ts",
     "storage": "node src/storage.ts",
     "start": "node src/runner.ts"
@@ -19,6 +19,7 @@
     "@earendil-works/pi-ai": "1.12.0",
     "@earendil-works/pi-durable": "1.12.0",
     "@earendil-works/pi-schema": "1.12.0",
+    "@js-temporal/polyfill": "0.5.1",
     "jose": "6.3.1"
   },
   "devDependencies": {

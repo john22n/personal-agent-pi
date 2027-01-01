@@ -1,13 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
-import { Activity, ArrowLeft, ArrowUp, Bookmark, Check, ChevronDown, ChevronRight, Layers, ListPlus, MessageCircle, X } from 'lucide-react';
+import { Activity, ArrowLeft, ArrowUp, Bell, Bookmark, Check, ChevronDown, ChevronRight, Layers, ListPlus, MessageCircle, X } from 'lucide-react';
 import type { ChatRun } from '../src/chat.ts';
 import { messageLimit } from '../src/chat-limits.ts';
+import type { Rule } from '../src/schedule-types.ts';
+import { resolveTime } from '../src/schedule-time.ts';
+import { Preview, ScheduleEditor } from './schedule-editor.tsx';
 import './chat.css';
 
 type Snapshot = { enabled: boolean; runs: ChatRun[]; paused?: string };
 type Input = { requestId: string; text: string; skills: string[] };
 type Pending = { kind: 'restored'; requestId: string; skills: string[] } | { kind: 'message'; input: Input };
-type Decision = { decisionId: string; allow: boolean };
+type Decision = { decisionId: string; allow: boolean; schedule?: Rule };
 const pendingKey = 'pi.pendingRequest';
 const label = { accepted: 'Accepted', queued: 'Queued', running: 'Running', waiting: 'Review needed', completed: 'Completed', failed: 'Failed' };
 const active = (run: ChatRun) => run.status !== 'completed' && run.status !== 'failed';
@@ -110,7 +113,8 @@ function useChatDelivery({ visible, refreshId, denied }: Omit<ChatProps, 'activi
 const guides = new Map([
   ['managing-work', { short: 'Work', icon: ListPlus, hint: 'Propose a task for your approval.' }],
   ['managing-memory', { short: 'Memory', icon: Bookmark, hint: 'Learn how to save or forget a preference.' }],
-  ['reviewing-status', { short: 'Status', icon: Activity, hint: 'Check what finished or needs a decision.' }],
+  ['reviewing-status', { short: 'Status', icon: Activity, hint: 'Share recent schedule and delivery status with OpenAI.' }],
+  ['managing-schedules', { short: 'Schedules', icon: Bell, hint: 'Propose a reminder or daily brief for approval.' }],
 ]);
 const title = (name: string) => name.charAt(0).toUpperCase() + name.slice(1).replaceAll('-', ' ');
 
@@ -171,7 +175,7 @@ function useSkillPicker(props: ChatProps, enabled: boolean, locked: boolean,
           e.preventDefault();
           if (matches[0]) toggle(matches[0].name);
         }}/>
-      {!matches.length && <p>No matching skill. Try work, memory or status.</p>}
+      {!matches.length && <p>No matching skill. Try work, memory, schedules or status.</p>}
       {matches.map(({ name, description }) => {
         const guide = guides.get(name);
         const Icon = guide?.icon ?? Layers;
@@ -187,6 +191,25 @@ function useSkillPicker(props: ChatProps, enabled: boolean, locked: boolean,
       onClick={() => open ? close() : setSearch('')}><Layers/>Skills<ChevronDown/></button>
   </div>;
   return { composer, menu, canPick, openSearch: () => setSearch(''), unavailable: enabled && catalog === null };
+}
+
+function ScheduleProposal({ initial, blocked, submit }: {
+  initial: Rule; blocked: boolean; submit: (command: Decision) => Promise<void>;
+}) {
+  const [editing,setEditing] = useState(false);
+  const [rule,setRule] = useState(initial);
+  const next = resolveTime(rule.date,rule.time,rule.zone);
+  return <div className="decision">
+    <strong>{rule.kind==='brief'?'Schedule daily brief':'Schedule reminder'}?</strong><p>{rule.title}</p>
+    <Preview rule={rule} next={next}/>
+    {rule.preferences && <small>{Object.values(rule.preferences).filter(Boolean).join(' · ')}</small>}
+    {next<=Date.now() && <p role="alert">This time has passed. Edit before confirming.</p>}
+    <div><button className="primary" disabled={blocked || next<=Date.now()} onClick={()=>submit({decisionId:rule.id,allow:true,schedule:rule})}>Confirm schedule</button>
+      <button disabled={blocked} onClick={()=>setEditing(true)}>Edit</button>
+      <button disabled={blocked} onClick={()=>submit({decisionId:rule.id,allow:false})}>Decline</button></div>
+    <small>Pi shares the result with OpenAI to finish the reply. Delivery stays in the app.</small>
+    {editing && <ScheduleEditor initial={rule} close={()=>setEditing(false)} review={updated=>{setRule(updated);setEditing(false);}}/>}
+  </div>;
 }
 
 export function Chat(props: ChatProps) {
@@ -235,7 +258,9 @@ export function Chat(props: ChatProps) {
           <div className="question">{!!run.skills?.length && <small>{run.skills.map(s => title(s.name)).join(' · ')}</small>}{run.text}</div>
           <div className="reply"><span className="pi-mark">π</span><div>
             {run.answer && <p>{run.answer}</p>}
+            {run.steps.includes('Schedule saved') && <><a href="#today">View Today <ChevronRight/></a><a href="#schedules">Manage schedules <ChevronRight/></a></>}
             {run.status === 'failed' ? <><p role="alert">{run.error || 'Chat stopped before completing.'}</p><a href="#workspace">Open Workspace <ChevronRight/></a></>
+            : run.decision?.schedule ? <ScheduleProposal key={run.decision.id} initial={run.decision.schedule} blocked={blocked} submit={submit}/>
             : run.decision ? <div className="decision">
               <strong>Add this task to Workspace?</strong><p>{run.decision.title}</p>
               <div><button className="primary" disabled={blocked} onClick={() => submit({ decisionId: run.decision!.id, allow: true })}><Check/>Add task</button>
@@ -288,7 +313,7 @@ export function Chat(props: ChatProps) {
             <button className="primary" aria-label="Send message" disabled={!canSend}><ArrowUp/></button>
           </div>
         </form>
-        <small aria-live="polite">{sending ? 'Sending…' : pending && !delivered ? 'Confirming delivery' : current?.decision ? 'Review the task before sending another message' : selected.length ? 'Skills apply to this message only. Tasks still need approval.' : canPick ? 'Choose Skills or type / to search.' : current ? label[current.status] : 'Pi will ask before adding tasks.'}{draft.length >= messageLimit * 0.9 && ` · ${draft.length}/${messageLimit}`}</small>
+        <small aria-live="polite">{sending ? 'Sending…' : pending && !delivered ? 'Confirming delivery' : current?.decision ? 'Review the proposal before sending another message' : selected.includes('reviewing-status') ? 'Recent schedule titles and status may be shared with OpenAI.' : selected.length ? 'Skills apply to this message only. Changes need approval.' : canPick ? 'Choose Skills or type / to search.' : current ? label[current.status] : 'Pi will ask before adding tasks.'}{draft.length >= messageLimit * 0.9 && ` · ${draft.length}/${messageLimit}`}</small>
       </div>
     </div>
     <aside className="run-panel">

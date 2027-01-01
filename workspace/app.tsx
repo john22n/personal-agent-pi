@@ -10,6 +10,7 @@ import { localDateKey, useWorkspace } from './use-workspace.ts';
 import './workspace.css';
 import { Chat } from './chat.tsx';
 import { MemoryPage } from './memory.tsx';
+import { ScheduleBoard } from './schedules.tsx';
 
 type Filter = Task['status'] | 'all';
 const filters: [Filter, string][] = [['open', 'Open'], ['completed', 'Completed'], ['cancelled', 'Cancelled'], ['all', 'All']];
@@ -22,7 +23,8 @@ function parseRoute(hash: string) {
     projectList: hash === '#projects',
     taskList: hash === '#workspace',
     memory: hash === '#memory',
-    tab: hash === '#more' || hash === '#memory' ? 'More' : showProjects || hash === '#workspace' ? 'Workspace' : hash === '#today' ? 'Today' : 'Chat',
+    schedules: hash === '#schedules',
+    tab: ['#more','#memory','#schedules'].includes(hash) ? 'More' : showProjects || hash === '#workspace' ? 'Workspace' : hash === '#today' ? 'Today' : 'Chat',
     activity: hash === '#activity',
   };
 }
@@ -95,14 +97,16 @@ function App() {
       {!data && loading && <p role="status">Loading your workspace…</p>}
       {data && <Chat visible={tab === 'Chat'} activity={route.activity} refreshId={refreshId} denied={denied}/>}
       {data && route.memory && <MemoryPage refreshId={refreshId} denied={denied}/>}
-      {data && tab !== 'Chat' && !route.memory && <>
+      {data && route.schedules && <ScheduleBoard manager today={today} refreshId={refreshId} denied={denied}/>}
+      {data && tab !== 'Chat' && !route.memory && !route.schedules && <>
         <div className="heading"><div>
           {project ? <a className="back" href="#projects">‹ All projects</a> : <small>{new Date(today+'T12:00').toLocaleDateString('en-US', {weekday:'long', month:'long', day:'numeric'})}</small>}
           <h1>{title}</h1>
         </div>{tab !== 'More' && <button className="primary" onClick={create}><Plus/>{route.projectList ? 'New project' : 'New task'}</button>}</div>
         {notice && <p role="status">{notice}</p>}
         {editing && <Editor initial={editing} projects={projects} close={() => setEditing(undefined)} saved={saved} denied={denied} refresh={refresh}/>}
-        {tab === 'More' ? <><a href="#memory" className="panel memory-link"><span>Memory<small>Manage your saved preferences</small></span><ChevronRight/></a>
+        {tab === 'More' ? <><a href="#schedules" className="panel memory-link"><span>Schedules<small>Reminders, daily briefs and delivery history</small></span><ChevronRight/></a>
+          <a href="#memory" className="panel memory-link"><span>Memory<small>Manage your saved preferences</small></span><ChevronRight/></a>
           <section className="panel"><h2>Appearance</h2><p>Choose how Pi looks on this device.</p>
           <div className="buttons">{([['System',Monitor], ['Light',Sun], ['Dark',Moon]] as const).map(([name,Icon]) =>
             <button key={name} aria-pressed={theme === name} onClick={() => setTheme(name)}><Icon/>{name}</button>)}</div>
@@ -110,6 +114,7 @@ function App() {
         : tab === 'Today' ? <WorkspaceLayout mobileSecondary="stack" secondary={
           <div className="panel daily-progress"><h2>Daily progress</h2><strong>{completed.length} of {total} done</strong><progress value={completed.length} max={total || 1} aria-label="Daily progress"/><p>{due.length} remaining</p><a href="#workspace">All tasks <ChevronRight/></a></div>
         }>
+          <ScheduleBoard manager={false} today={today} refreshId={refreshId} denied={denied}/>
           {due.some(t => t.due < today) && <section className="late"><h2>Overdue</h2>{rows(due.filter(t => t.due < today), '')}</section>}
           <section><h2>Due today</h2>{rows(due.filter(t => t.due === today), 'Nothing due today.')}</section>
           {completed.length > 0 && <details><summary>Completed today · {completed.length}</summary>{rows(completed,'')}</details>}

@@ -1,0 +1,36 @@
+.schedule-pair, .games, .schedule-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
+.schedule-grid { gap:32px; align-items:start; }
+.schedule-grid .task { border-radius:12px; padding:12px; }
+.schedule-detail, .schedule-detail .buttons, .schedule-editor details { margin:0; }
+.schedule-editor details label { display:block; margin-top:12px; }
+.schedule-editor footer { flex-wrap:wrap; }
+.time-preview { margin:0; background:var(--wash); padding:12px; border-radius:12px; }
+.time-preview small { margin-top:4px; }
+.schedules .between, .weather { display:flex; align-items:center; gap:10px; }
+.schedules .between { justify-content:space-between; flex-wrap:wrap; }
+.between button, .all-schedules { color:var(--accent); padding-inline:0; }
+.all-schedules { justify-content:flex-start; font-size:14px; }
+.delivery { margin:14px 0; }
+.delivery h2, .schedule-detail h2 { font-size:22px; }
+.morning { background:linear-gradient(150deg,var(--wash),var(--panel) 36%); }
+.delivery details { margin:6px 0 0; }
+.delivery summary, .between button { font-size:14px; color:var(--accent); padding-block:9px; }
+.delivery details small { margin-bottom:5px; }
+.weather { margin:16px 0; }
+.weather svg { width:38px; height:38px; color:var(--accent); }
+.weather b { font-size:28px; letter-spacing:-.045em; white-space:nowrap; }
+.games:not(:empty) { margin:12px 0; }
+.games > div { padding:12px; border-radius:12px; border:1px solid var(--line); background:var(--panel); font-size:14px; font-variant-numeric:tabular-nums; }
+.games .between { flex-wrap:nowrap; margin-top:4px; }
+.games small { margin:5px 0; }
+.games summary { padding-block:4px; }
+.approval { padding:10px 0; border-block:1px solid var(--line); }
+@media(max-width:740px) {
+  .schedule-grid { grid-template-columns:minmax(0,1fr); gap:16px; }
+  .schedule-detail { grid-row:1; }
+  .games { gap:7px; }
+  .games > div { padding:9px; }
+  .schedule-pair { grid-template-columns:minmax(0,1.18fr) minmax(0,1fr); }
+  .schedule-pair input { padding-inline:4px; }
+}
+@media(max-width:375px) { .schedule-pair,.games { grid-template-columns:minmax(0,1fr); } }
