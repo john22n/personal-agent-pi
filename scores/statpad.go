@@ -184,12 +184,12 @@ func parseStatpadGames(data []byte, league string, day time.Time) ([]game, error
 	return games, nil
 }
 
-func (b *board) refresh(l *leagueCache, day, now time.Time) error {
+func (b *board) refresh(l *leagueCache, day, now time.Time) *string {
 	date := day.Format(time.DateOnly)
 	q := url.Values{"from": {day.AddDate(0, 0, -1).UTC().Format(time.RFC3339)}, "to": {day.AddDate(0, 0, 1).UTC().Format(time.RFC3339)}}
 	req, err := http.NewRequest("GET", "https://api.statpad.dev/v1/"+l.league+"/games?"+q.Encode(), nil)
 	if err != nil {
-		return err
+		return new("request")
 	}
 	req.Header.Set("Authorization", "Bearer "+b.key)
 	if date == l.Date && l.etag != "" {
@@ -197,35 +197,54 @@ func (b *board) refresh(l *leagueCache, day, now time.Time) error {
 	}
 	res, err := b.client.Do(req)
 	if err != nil {
-		return err
+		return new("transport")
 	}
 	defer res.Body.Close()
 	if res.StatusCode == 304 && req.Header.Get("If-None-Match") != "" {
 		return nil
 	}
+	switch res.StatusCode {
+	case 401, 403:
+		return new("auth")
+	case 402:
+		return new("quota")
+	case 200, 429:
+	default:
+		if res.StatusCode >= 500 {
+			return new("server")
+		}
+		return new("request")
+	}
 	const limit = 1 << 20
 	data, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
-	if err != nil || len(data) > limit {
-		return invalid
-	}
 	if res.StatusCode == 429 {
 		var quota struct {
+			Code  string    `json:"code"`
 			Reset time.Time `json:"resets_at"`
 		}
-		if json.Unmarshal(data, &quota) == nil && quota.Reset.After(l.next) {
-			l.next = quota.Reset
+		reason := "rate-limit"
+		if err == nil && len(data) <= limit && json.Unmarshal(data, &quota) == nil {
+			if quota.Code == "quota_exhausted" {
+				reason = "quota"
+			}
+			if quota.Reset.After(l.next) {
+				l.next = quota.Reset
+			}
 		}
 		if d, e := time.ParseDuration(res.Header.Get("Retry-After") + "s"); e == nil && now.Add(d).After(l.next) {
 			l.next = now.Add(d)
 		}
-		return invalid
+		return &reason
 	}
-	if res.StatusCode != 200 {
-		return invalid
+	if err != nil {
+		return new("transport")
+	}
+	if len(data) > limit {
+		return new("invalid")
 	}
 	games, err := parseStatpadGames(data, l.league, day)
 	if err != nil {
-		return err
+		return new("invalid")
 	}
 	l.Games, l.Date, l.etag = games, date, res.Header.Get("ETag")
 	l.SourceAt = nil
