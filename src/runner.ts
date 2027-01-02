@@ -15,6 +15,7 @@ import { get, type IncomingMessage } from "node:http";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { body, HttpError, serve } from "./http.ts";
+import { Health, httpReason } from "./health.ts";
 import {
   authFromEnv,
   createRunnerVerifier,
@@ -45,6 +46,7 @@ async function openSession(
   url: string,
   token: string,
   owner: RunnerOwnership,
+  health: Health,
   chatConfig?: ChatConfig,
   skills?: SkillCatalog
 ) {
@@ -69,7 +71,7 @@ async function openSession(
   let chat: Awaited<ReturnType<typeof openChat>>;
   const scheduler = scheduleExtension(() => chat.read());
   registry.install(scheduler.extension);
-  const storage = await connect(url, token, owner);
+  const storage = await connect(url, token, owner, health);
   const models = createModels();
   const faux = fauxProvider();
   async function respond() {
@@ -86,7 +88,7 @@ async function openSession(
   }
   faux.setResponses([respond]);
   models.setProvider(faux.provider);
-  const provider = chatProvider(chatConfig, () => harness);
+  const provider = chatProvider(chatConfig, () => harness, health);
   models.setProvider(provider);
   harness = await Harness.open(
     storage,
@@ -140,6 +142,7 @@ export async function startRunner(
   scoresSocket?: string
 ) {
   const verify = createRunnerVerifier(settings, storageToken);
+  const health = new Health();
   let skills: SkillCatalog | undefined;
   if (settings.mode === "browser" && chatConfig) {
     try {
@@ -158,6 +161,7 @@ export async function startRunner(
       storageUrl,
       storageToken,
       owner,
+      health,
       settings.mode === "browser" ? chatConfig : undefined,
       skills
     );
@@ -197,6 +201,12 @@ export async function startRunner(
   const service = await serve(
     verify,
     async (req) => {
+      if (
+        settings.mode === "browser" &&
+        req.method === "GET" &&
+        req.url === "/workspace?health"
+      )
+        return health.report();
       if (
         req.method === "GET" &&
         req.url &&
@@ -241,9 +251,12 @@ export async function startRunner(
           response.destroy();
           throw new HttpError(503);
         }
-        return body(response, 512 * 1024).catch(() => {
+        const board = await body(response, 512 * 1024).catch(() => {
           throw new HttpError(503);
         });
+        for (const league of ["nba", "nfl"] as const)
+          health.league(league, board?.leagues?.[league]?.observation);
+        return board;
       }
       const session = active;
       if (!session) throw new HttpError(503);
@@ -381,7 +394,18 @@ export async function startRunner(
       return result.finally(() => queued--);
     },
     port,
-    host
+    host,
+    (req, status, duration) => {
+      if (
+        settings.mode !== "browser" ||
+        req.url === "/workspace?health" ||
+        req.url === "/" ||
+        req.url?.startsWith("/assets/")
+      )
+        return;
+      if (status >= 400 && status < 500) return;
+      health.record("app", duration, status >= 500 ? httpReason(status) : null);
+    }
   );
   const supervision = supervise();
   return {

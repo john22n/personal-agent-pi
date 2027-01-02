@@ -4,6 +4,7 @@ import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
 import { createSession, type EntryId, ROOT_CONVERSATION_ID as id, StorageRequestError } from '@earendil-works/pi-durable';
 import { startStorage } from './backend.ts';
 import { connect } from '../src/remote.ts';
+import { Health } from '../src/health.ts';
 import { proxy } from './proxy.ts';
 import { bearerVerifier, body, serve } from '../src/http.ts';
 
@@ -38,6 +39,19 @@ test('ID blocks survive owner rotation and a superseded runner cannot renew', as
   assert.ok(await replacement.mintId() > Math.max(...ids));
 });
 
+test('health recognizes successful entry reads with a commit sequence', async (t) => {
+  const token = crypto.randomUUID();
+  const service = await startStorage(':memory:', token);
+  t.after(service.close);
+  const health = new Health();
+  const remote = await connect(service.url, token, undefined, health);
+  await remote.commit([[{ type: 'conversation', value: { id } }]], () => {}, context);
+  const entry = { id: await remote.mintId<EntryId>(), conversationId: id, kind: 'note' };
+  await remote.commit([[{ type: 'entry', value: entry }]], () => {}, context);
+  assert.deepEqual((await remote.entry(entry.id, context))?.entry, entry);
+  assert.equal(health.report().services.storage.reason, null);
+});
+
 test('a delayed receipt cannot expose a reserved ID that is already stored', async (t) => {
   const token = crypto.randomUUID();
   const service = await startStorage(':memory:', token);
@@ -68,7 +82,8 @@ test('a lost commit receipt replays once with a stable ID; changed payload is re
     (body) => JSON.parse(body).method === 'commit' && attempts.push(body) === 1,
   );
   t.after(transport.close);
-  const remote = await connect(transport.url, token);
+  const health = new Health();
+  const remote = await connect(transport.url, token, undefined, health);
   const seqs: number[] = [];
   const result = await remote.commit(
     [[{ type: 'conversation', value: { id } }]],
@@ -79,6 +94,10 @@ test('a lost commit receipt replays once with a stable ID; changed payload is re
   assert.equal(seqs.length, 1);
   assert.equal(attempts.length, 2);
   assert.equal(attempts[0], attempts[1]);
+  const { storage } = health.report().services;
+  assert.equal(storage.total, 3); // Claim, dropped commit response, replay.
+  assert.equal(storage.successes, 2);
+  assert.equal(storage.reason, null);
   const changed = JSON.parse(attempts[0]);
   changed.args[0][0][0].value.id = 500;
   const conflict = await fetch(service.url + '/v1/storage', {
@@ -163,9 +182,11 @@ test('a mismatched receipt never signals durability', async (t) => {
     return { value: { batchId: crypto.randomUUID(), kind: 'stored', stored: 1, seqs: [1] } };
   });
   t.after(broken.close);
-  const remote = await connect(broken.url, token);
+  const health = new Health();
+  const remote = await connect(broken.url, token, undefined, health);
   await assert.rejects(
     remote.commit([[{ type: 'conversation', value: { id } }]], () => assert.fail(), context),
     /Invalid receipt/,
   );
+  assert.equal(health.report().services.storage.reason, 'invalid');
 });

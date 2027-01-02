@@ -1,6 +1,7 @@
 import type { Context } from '@earendil-works/chord/context';
 import { StorageRequestError, type Id, type Storage, type Seq } from '@earendil-works/pi-durable';
 import { HttpError } from './http.ts';
+import { httpReason, type Health, type Reason } from './health.ts';
 
 export interface RunnerOwnership {
   fence?: string;
@@ -11,7 +12,16 @@ function validCredential(value: string | undefined): value is string {
   return typeof value === 'string' && /^[!-~]+$/.test(value);
 }
 
-export async function connect(url: string, token: string, runner?: RunnerOwnership): Promise<Storage> {
+type Receipt = { seqs: Seq[]; stored: number; kind: string; refused: string };
+
+function validReceipt(result: Receipt, length: number) {
+  return Array.isArray(result?.seqs) && result.seqs.length === result.stored &&
+    result.seqs.every((seq, i) => Number.isSafeInteger(seq) && (!i || seq > result.seqs[i - 1])) &&
+    ((result.kind === 'stored' && result.stored === length) ||
+      (result.kind === 'refused' && result.stored < length && typeof result.refused === 'string'));
+}
+
+export async function connect(url: string, token: string, runner?: RunnerOwnership, health?: Health): Promise<Storage> {
   const endpoint = URL.parse(url);
   const local = endpoint && ['127.0.0.1', '[::1]', 'localhost'].includes(endpoint.hostname);
   if (
@@ -41,20 +51,59 @@ export async function connect(url: string, token: string, runner?: RunnerOwnersh
     if (closed) throw new Error('Storage closed');
     const batchId = method === 'commit' ? crypto.randomUUID() : undefined;
     const body = JSON.stringify({ method, args, fence, batchId });
+    // Only a missing single record may be encoded as an empty object.
+    function outcome(reply: Awaited<ReturnType<Response['json']>>): Reason | null {
+      if (!reply || typeof reply !== 'object' || Array.isArray(reply)) return 'invalid';
+      if (reply.failure) return 'server';
+      if (reply.invalid !== undefined) return 'request';
+      const value = reply.value;
+      if (method === 'claim') return typeof value === 'string' && value ? null : 'invalid';
+      if (method === 'renew') return value === args[0] ? null : 'invalid';
+      if (method === 'mintId') return Number.isSafeInteger(value) ? null : 'invalid';
+      if (method === 'reserveIds') return Array.isArray(value) && value.length === 2 &&
+        value.every(Number.isSafeInteger) && value[0] > last && value[1] >= value[0] ? null : 'invalid';
+      if (method === 'commit') {
+        if (value?.batchId !== batchId || !Array.isArray(args[0]) || !validReceipt(value, args[0].length)) return 'invalid';
+        return value.kind === 'refused' ? 'request' : null;
+      }
+      if (method.startsWith('scan')) return Array.isArray(value?.items) &&
+        value.items.every((item: { id?: unknown }) => Number.isSafeInteger(item?.id)) ? null : 'invalid';
+      if (value === undefined && !Object.keys(reply).length) return null;
+      if (method === 'entry') return Number.isSafeInteger(value?.entry?.id) &&
+        Number.isSafeInteger(value.commitSeq) ? null : 'invalid';
+      if (method === 'document') return Number.isSafeInteger(value?.record?.id) &&
+        Number.isSafeInteger(value.version) && Number.isSafeInteger(value.deltasSinceBase) &&
+        value.value && typeof value.value === 'object' && !Array.isArray(value.value) ? null : 'invalid';
+      return Number.isSafeInteger(value?.id) ? null : 'invalid';
+    }
     async function send() {
       const timeout = AbortSignal.timeout(5000);
-      const response = await fetch(rpc, {
-        method: 'POST',
-        redirect: 'error',
-        headers,
-        body,
-        signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
-      });
-      if (response.status === 413 && method !== 'commit' && method !== 'mintId' && method !== 'claim') {
-        throw new StorageRequestError('Read exceeds storage limits');
+      const start = performance.now();
+      let reason: Reason | null = 'transport';
+      try {
+        const response = await fetch(rpc, {
+          method: 'POST',
+          redirect: 'error',
+          headers,
+          body,
+          signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
+        });
+        if (!response.ok) {
+          reason = httpReason(response.status);
+          if (response.status === 413 && method !== 'commit' && method !== 'mintId' && method !== 'claim') {
+            throw new StorageRequestError('Read exceeds storage limits');
+          }
+          throw new HttpError(response.status);
+        }
+        const reply = await response.json();
+        if (health) reason = outcome(reply);
+        return reply;
+      } catch (error) {
+        if (error instanceof SyntaxError) reason = 'invalid';
+        throw error;
+      } finally {
+        health?.record('storage', performance.now() - start, reason);
       }
-      if (!response.ok) throw new HttpError(response.status);
-      return response.json();
     }
     const reply = await send().catch((error) => {
       if (!batchId || (error instanceof HttpError && error.status < 500)) throw error;
@@ -89,23 +138,13 @@ export async function connect(url: string, token: string, runner?: RunnerOwnersh
   let writing: Promise<unknown> | undefined;
   return {
     async commit(batches, receive) {
-      const receipt = call<{ seqs: Seq[]; stored: number; kind: string; refused: string }>(
+      const receipt = call<Receipt>(
         'commit',
         [batches],
       );
       if (runner) writing = receipt;
       const result = await receipt;
-      if (
-        !Array.isArray(result.seqs) ||
-        result.seqs.length !== result.stored ||
-        !result.seqs.every((seq, i) => Number.isSafeInteger(seq) && (!i || seq > result.seqs[i - 1])) ||
-        !(
-          (result.kind === 'stored' && result.stored === batches.length) ||
-          (result.kind === 'refused' &&
-            result.stored < batches.length &&
-            typeof result.refused === 'string')
-        )
-      ) {
+      if (!validReceipt(result, batches.length)) {
         closed = true;
         writing = undefined;
         throw new Error('Invalid receipt');

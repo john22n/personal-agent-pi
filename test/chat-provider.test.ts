@@ -6,6 +6,7 @@ import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { chat, workspaceExtension } from "../src/chat-approval.ts";
 import { openChat } from "../src/chat.ts";
 import { chatProvider, readUsage } from "../src/chat-provider.ts";
+import { Health } from "../src/health.ts";
 import { connect } from "../src/remote.ts";
 import { startStorage } from "./backend.ts";
 import { fixture } from "./chat-fixture.ts";
@@ -59,6 +60,8 @@ test("Chat reserves before dispatch, reconciles usage and keeps uncertain spend 
     await db.close();
   });
   const requests: Request[] = [];
+  const health = new Health();
+  const modelHealth = () => health.report().services.model;
   let status = 200;
   let event: object | undefined;
   models.setProvider(
@@ -77,7 +80,8 @@ test("Chat reserves before dispatch, reconciles usage and keeps uncertain spend 
             : new Response("sensitive failure detail", { status });
         },
       },
-      () => harness
+      () => harness,
+      health
     )
   );
   const model = models.getModel("openai", "gpt-5.4-mini")!;
@@ -104,6 +108,8 @@ test("Chat reserves before dispatch, reconciles usage and keeps uncertain spend 
     /input limit/
   );
   assert.equal(requests.length, 1);
+  assert.equal(modelHealth().successes, 1);
+  const successAt = modelHealth().successAt;
   const now = Date.now;
   let offset = 0;
   t.mock.method(Date, "now", () => now() + offset);
@@ -116,10 +122,13 @@ test("Chat reserves before dispatch, reconciles usage and keeps uncertain spend 
         : "Provider authentication failed."
     );
     assert.equal((await run(user)).errorMessage, result.errorMessage);
+    assert.equal(modelHealth().reason, status === 429 ? "rate-limit" : "auth");
+    assert.equal(modelHealth().successAt, successAt);
+    assert.equal(modelHealth().total, requests.length);
     offset += 61_000;
   }
   assert.equal(requests.length, 4);
-  for (const [failure, expected] of [
+  for (const [failure, expected, reason] of [
     [
       {
         type: "response.failed",
@@ -130,26 +139,33 @@ test("Chat reserves before dispatch, reconciles usage and keeps uncertain spend 
         },
       },
       "Provider usage limit reached.",
+      "quota",
     ],
     [
       { type: "error", code: "invalid_api_key", message: "private" },
       "Provider authentication failed.",
+      "auth",
     ],
     [
       { error: { code: "insufficient_quota", message: "private" } },
       "Chat stream failed. Try again in a minute.",
+      "quota",
     ],
   ] as const) {
     event = failure;
     assert.equal((await run(user)).errorMessage, expected);
     event = undefined;
     assert.equal((await run(user)).errorMessage, expected);
+    assert.equal(modelHealth().reason, reason);
+    assert.equal(modelHealth().total, requests.length);
     offset += 61_000;
   }
   assert.equal(requests.length, 7);
   // 24 uncertain calls plus the fractional cost of two successes leave less than one reservation.
   status = 200;
   assert.equal((await run(user)).stopReason, "stop");
+  assert.equal(modelHealth().reason, null);
+  assert.equal(modelHealth().successes, 2);
   status = 500;
   for (let i = 0; i < 18; i++)
     assert.equal((await run(user)).errorMessage, "Chat request failed.");
@@ -157,6 +173,8 @@ test("Chat reserves before dispatch, reconciles usage and keeps uncertain spend 
   harness = await open();
   assert.equal((await run(user)).errorMessage, "Chat budget exhausted.");
   assert.equal(requests.length, 26);
+  assert.equal(modelHealth().total, 26);
+  assert.equal(modelHealth().reason, "server");
   const report = await readUsage(harness, {
     todayStart: Date.now() - 30_000,
     windowStart: now() - 60_000,
