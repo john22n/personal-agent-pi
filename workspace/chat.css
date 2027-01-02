@@ -19,6 +19,20 @@
 .reply > div { min-width: 0; }
 .reply p:not([role=alert]) { color: var(--text); margin-block: 4px 14px; }
 .reply a, .run-panel a { width: fit-content; color: var(--accent); padding-inline: 0; }
+.answer { font-size: 16px; line-height: 1.6; }
+.answer p { white-space: pre-line; }
+.answer :is(h1,h2,h3,h4,h5,h6) { font-size: 1.1em; letter-spacing: -.025em; margin: 1.2em 0 .4em; line-height: 1.3; }
+.answer h1 { font-size: 1.4em; }
+.answer h2 { font-size: 1.24em; }
+.answer > :first-child { margin-top: 4px; }
+.answer :is(ul,ol) { padding-left: 1.5em; margin: .4em 0 1em; }
+.answer li::marker { color: var(--accent); }
+.answer hr { border: 0; border-top: 1px solid var(--line); margin: 1.4em 0; }
+.answer blockquote { border-left: 3px solid var(--accent); margin-inline: 0; padding-left: 1em; }
+.answer code { background: var(--wash); border-radius: 5px; padding: .1em .3em; font-size: .9em; }
+.answer pre { overflow-x: auto; background: var(--panel); border: 1px solid var(--line); padding: 14px; border-radius: 10px; }
+.answer pre code { background: none; padding: 0; }
+.answer a { display: inline; padding: 0; text-decoration: underline; text-underline-offset: 3px; }
 .decision { padding: 18px; border: 1px solid var(--accent); background: var(--panel); border-radius: 15px; }
 .decision > div { flex-wrap: wrap; margin-block: 15px 10px; }
 .decision button:last-child { border: 1px solid var(--line); }

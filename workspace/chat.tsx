@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
+import Markdown from 'react-markdown';
 import { Activity, ArrowLeft, ArrowUp, Bell, Bookmark, Check, ChevronDown, ChevronRight, Layers, ListPlus, MessageCircle, X } from 'lucide-react';
 import type { ChatRun } from '../src/chat.ts';
 import { messageLimit } from '../src/chat-limits.ts';
@@ -6,6 +7,15 @@ import type { Rule } from '../src/schedule-types.ts';
 import { resolveTime } from '../src/schedule-time.ts';
 import { Preview, ScheduleEditor } from './schedule-editor.tsx';
 import './chat.css';
+
+const Answer = memo(function Answer({ text }: { text: string }) {
+  return <div className="answer"><Markdown components={{
+    img: ({ alt }) => <>{alt}</>,
+    a: ({ children, href }) => href && /^https?:\/\//i.test(href)
+      ? <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>
+      : <>{children}</>,
+  }}>{text}</Markdown></div>;
+});
 
 type Snapshot = { enabled: boolean; runs: ChatRun[]; paused?: string };
 type Input = { requestId: string; text: string; skills: string[] };
@@ -261,7 +271,7 @@ export function Chat(props: ChatProps) {
         {runs.map(run => <article key={run.requestId}>
           <div className="question">{!!run.skills?.length && <small>{run.skills.map(s => title(s.name)).join(' · ')}</small>}{run.text}</div>
           <div className="reply"><span className="pi-mark">π</span><div>
-            {run.answer && <p>{run.answer}</p>}
+            {run.answer && <Answer text={run.answer}/>}
             {run.steps.includes('Schedule saved') && <><a href="#today">View Today <ChevronRight/></a><a href="#schedules">Manage schedules <ChevronRight/></a></>}
             {run.status === 'failed' ? <><p role="alert">{run.error || 'Chat stopped before completing.'}</p><a href="#workspace">Open Workspace <ChevronRight/></a></>
             : run.decision?.schedule ? <ScheduleProposal key={run.decision.id} initial={run.decision.schedule} initialNext={run.decision.next} blocked={blocked} submit={submit}/>
