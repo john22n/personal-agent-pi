@@ -20,12 +20,31 @@ import (
 
 const liveWindow = 90 * time.Second
 
+type failureReason string
+
+const (
+	reasonAuth      failureReason = "auth"
+	reasonQuota     failureReason = "quota"
+	reasonRateLimit failureReason = "rate-limit"
+	reasonTransport failureReason = "transport"
+	reasonServer    failureReason = "server"
+	reasonInvalid   failureReason = "invalid"
+	reasonRequest   failureReason = "request"
+)
+
+type observation struct {
+	At         int64          `json:"at"`
+	DurationMs int64          `json:"durationMs"`
+	Reason     *failureReason `json:"reason"`
+}
+
 type snapshot struct {
-	Date      string     `json:"date"`
-	State     string     `json:"state"`
-	SourceAt  *time.Time `json:"sourceAt"`
-	CheckedAt *time.Time `json:"checkedAt"`
-	Games     []game     `json:"-"`
+	Observation observation `json:"observation"`
+	Date        string      `json:"date"`
+	State       string      `json:"state"`
+	SourceAt    *time.Time  `json:"sourceAt"`
+	CheckedAt   *time.Time  `json:"checkedAt"`
+	Games       []game      `json:"-"`
 }
 
 type leagueCache struct {
@@ -59,8 +78,10 @@ func (b *board) read(l *leagueCache) snapshot {
 		l.next = now.Add(30 * time.Second)
 		local := now.In(b.zone)
 		day := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, b.zone)
-		if b.refresh(l, day, now) == nil {
-			checked := b.now().UTC()
+		reason := b.refresh(l, day, now)
+		checked := b.now().UTC()
+		l.Observation = observation{checked.UnixMilli(), max(0, checked.Sub(now).Milliseconds()), reason}
+		if reason == nil {
 			l.CheckedAt = &checked
 			l.State = "ok"
 			if midnight := day.AddDate(0, 0, 1); midnight.Before(l.next) {

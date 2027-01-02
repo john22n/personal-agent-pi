@@ -1,3 +1,44 @@
+.health dl {
+  margin: 14px 0;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.health dl > div {
+  display: grid;
+  grid-template-columns: 1fr 1fr 2.5fr 1fr;
+  align-items: baseline;
+  gap: 8px;
+  padding: 12px 0;
+  border-top: 1px solid var(--line);
+}
+.health dt,
+.health [data-state] {
+  font-weight: 600;
+}
+.health dd {
+  margin: 0;
+  color: var(--muted);
+}
+.health dd:last-child {
+  text-align: right;
+}
+.health [data-state="Healthy"] {
+  color: var(--accent);
+}
+.health [data-state="Degraded"],
+.health [data-state="Unavailable"],
+.health [role="alert"] {
+  color: var(--alert);
+}
+@media (max-width: 740px) {
+  .health dl > div {
+    grid-template-columns: 1fr auto;
+    gap: 3px 8px;
+  }
+  .health [data-state] {
+    text-align: right;
+  }
+}
 .work-summary {
   display: grid;
   grid-template-columns: 1fr 1fr;

@@ -8,6 +8,7 @@ import {
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { defineDoc, type Harness } from "@earendil-works/pi-durable";
 import type { ReportingWindow } from "./schedule-time.ts";
+import { httpReason, type Health, type Reason } from "./health.ts";
 
 export type ChatConfig = { apiKey: string; fetch?: typeof fetch };
 
@@ -132,9 +133,112 @@ function recentTurns(messages: Message[]) {
   ];
 }
 
+function modelReason(code: unknown): Reason | undefined {
+  switch (code) {
+    case "insufficient_quota":
+    case "usage_limit_reached":
+    case "billing_hard_limit_reached":
+      return "quota";
+    case "rate_limit_exceeded":
+      return "rate-limit";
+    case "invalid_api_key":
+    case "authentication_error":
+    case "permission_denied":
+    case "invalid_authentication":
+      return "auth";
+    case "server_error":
+    case "internal_server_error":
+      return "server";
+    case "invalid_request_error":
+    case "context_length_exceeded":
+      return "request";
+  }
+}
+
+function nonempty(text: unknown) {
+  return typeof text === "string" && text.trim().length > 0;
+}
+
+function validOutputItem(item: unknown): item is { type: string } {
+  if (!item || typeof item !== "object" || !("type" in item)) return false;
+  if (item.type === "reasoning")
+    return "summary" in item && Array.isArray(item.summary);
+  if (item.type === "function_call")
+    return (
+      "call_id" in item &&
+      nonempty(item.call_id) &&
+      "name" in item &&
+      nonempty(item.name) &&
+      "arguments" in item &&
+      nonempty(item.arguments)
+    );
+  return (
+    item.type === "message" &&
+    "content" in item &&
+    Array.isArray(item.content) &&
+    item.content.length > 0 &&
+    item.content.every(
+      (part) =>
+        (part?.type === "output_text" && nonempty(part.text)) ||
+        (part?.type === "refusal" && nonempty(part.refusal))
+    )
+  );
+}
+
+// Named SSE errors and HTTP errors can be consumed by the SDK before Pi sees
+// the code. Inspect bounded frames inline, without teeing or draining the stream.
+function observeBody(response: Response, fail: (reason: Reason) => void) {
+  if (!response.body || (!response.ok && ![400, 429].includes(response.status)))
+    return response;
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let pending = "";
+  function inspect(text: string) {
+    try {
+      const payload = JSON.parse(text);
+      const error = payload?.error ?? payload;
+      const reason = modelReason(error?.code) ?? modelReason(error?.type);
+      if (reason && (response.ok || reason !== "request")) fail(reason);
+    } catch {
+      // A missing or malformed code cannot override the HTTP/stream result.
+    }
+  }
+  return new Response(
+    new ReadableStream({
+      async pull(controller) {
+        try {
+          const { value, done } = await reader.read();
+          if (done) {
+            if (!response.ok) inspect(pending);
+            controller.close();
+            return;
+          }
+          pending += decoder.decode(value, { stream: true });
+          if (response.ok) {
+            const frames = pending.split(/\r?\n\r?\n/);
+            pending = frames.pop()!;
+            for (const frame of frames) {
+              if (/^event: *error\s*$/m.test(frame))
+                inspect(frame.match(/^data: *(.*)$/m)?.[1] ?? "");
+            }
+          }
+          pending = pending.slice(-8192);
+          controller.enqueue(value);
+        } catch (error) {
+          fail("transport");
+          controller.error(error);
+        }
+      },
+      cancel: (reason) => reader.cancel(reason),
+    }),
+    response
+  );
+}
+
 export function chatProvider(
   config: ChatConfig | undefined,
-  session: () => Harness
+  session: () => Harness,
+  health?: Health
 ): Provider<"openai-responses"> {
   const openai = openaiProvider();
   const stream: Provider<"openai-responses">["streamSimple"] = (
@@ -149,11 +253,16 @@ export function chatProvider(
       const harness = session();
       let failure = "Chat request failed.";
       let reserved = false;
+      let start = 0;
+      let beforePause: { duration: number; at: number } | undefined;
+      let outcome: Reason = "transport";
+      let validResponse = false;
       const callId = crypto.randomUUID();
       let streaming = false;
       let validReceipt = false;
       let input: number | undefined, output: number | undefined;
       async function pause(reason: PauseReason) {
+        beforePause ??= { duration: performance.now() - start, at: Date.now() };
         streaming = false;
         failure = chatErrors[reason];
         await harness.commit(async (tx) => {
@@ -188,6 +297,8 @@ export function chatProvider(
               type?: string;
               code?: string;
               response?: {
+                status?: string;
+                output?: unknown[];
                 error?: { code?: string };
                 usage?: {
                   input_tokens: number;
@@ -201,6 +312,13 @@ export function chatProvider(
               event?.type === "response.incomplete" ||
               event?.type === "response.failed"
             ) {
+              validResponse =
+                event.type.slice("response.".length) ===
+                  event.response?.status &&
+                !event.response?.error &&
+                Array.isArray(event.response?.output) &&
+                event.response.output.every(validOutputItem) &&
+                event.response.output.some((item) => item.type !== "reasoning");
               const raw = event.response?.usage;
               const cached = raw?.input_tokens_details?.cached_tokens ?? 0;
               input =
@@ -225,31 +343,14 @@ export function chatProvider(
                 cached >= 0 &&
                 cached <= input;
             }
+            if (event?.type !== "error" && event?.type !== "response.failed")
+              return;
             const code =
-              event?.type === "error"
-                ? event.code
-                : event?.type === "response.failed"
-                  ? event.response?.error?.code
-                  : undefined;
-            if (!code) return;
-            if (
-              [
-                "insufficient_quota",
-                "rate_limit_exceeded",
-                "usage_limit_reached",
-                "billing_hard_limit_reached",
-              ].includes(code)
-            )
+              event.type === "error" ? event.code : event.response?.error?.code;
+            outcome = modelReason(code) ?? "server";
+            if (outcome === "quota" || outcome === "rate-limit")
               await pause("quota");
-            if (
-              [
-                "invalid_api_key",
-                "authentication_error",
-                "permission_denied",
-                "invalid_authentication",
-              ].includes(code)
-            )
-              await pause("auth");
+            if (outcome === "auth") await pause("auth");
           },
           async fetch(url, init) {
             if (
@@ -287,19 +388,44 @@ export function chatProvider(
               throw Error(failure);
             }
             reserved = true;
+            start = performance.now();
             const response = await (config.fetch ?? fetch)(url, {
               ...init,
               redirect: "error",
             });
             streaming = response.ok;
+            outcome = response.ok ? "invalid" : httpReason(response.status);
             if ([401, 403, 429].includes(response.status)) {
               await pause(response.status === 429 ? "quota" : "auth");
             }
-            return response;
+            return health
+              ? observeBody(response, (reason) => {
+                  outcome = reason;
+                })
+              : response;
           },
         }
       );
       for await (const event of events) {
+        if (reserved && (event.type === "done" || event.type === "error")) {
+          const success =
+            event.type === "done" &&
+            validResponse &&
+            event.message.content.some((part) =>
+              part.type === "text"
+                ? nonempty(part.text)
+                : part.type === "toolCall" &&
+                  nonempty(part.id) &&
+                  nonempty(part.name) &&
+                  !part.argumentsError
+            );
+          health?.record(
+            "model",
+            beforePause?.duration ?? performance.now() - start,
+            success ? null : outcome,
+            beforePause?.at
+          );
+        }
         if (event.type === "error") {
           // Named SSE errors can be consumed by the SDK before Pi sees the provider code.
           if (streaming) await pause("stream");

@@ -15,12 +15,17 @@ export async function serve(
   handle: (req: IncomingMessage) => Promise<unknown>,
   port = 0,
   host = '127.0.0.1',
+  observe?: (req: IncomingMessage, status: number, durationMs: number) => void,
 ) {
   const server = createServer({ requestTimeout: 10000 }, async (req, res) => {
     res.setHeader('content-type', 'application/json');
     res.setHeader('cache-control', 'no-store');
     try {
       if (!await verify(req)) throw new HttpError(401);
+      if (observe) {
+        const start = performance.now();
+        res.once('finish', () => observe(req, res.statusCode, performance.now() - start));
+      }
       const result = await handle(req);
       if (result instanceof Response) {
         res.statusCode = result.status;

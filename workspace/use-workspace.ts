@@ -45,6 +45,7 @@ export function localDateKey(date: Date) {
 export function useWorkspace(onDenied: () => void) {
   const [data, setData] = useState<Workspace>();
   const [error, setError] = useState("");
+  const [accessDenied, setAccessDenied] = useState(false);
   const [loading, setLoading] = useState(true);
   const [refreshId, setRefreshId] = useState(0);
   const [today, setToday] = useState(() => localDateKey(new Date()));
@@ -59,6 +60,7 @@ export function useWorkspace(onDenied: () => void) {
         return false;
       read.current?.abort();
       setLoading(false);
+      setAccessDenied(true);
       onDenied();
       setData(undefined);
       setError(response.status === 403 ? "Access denied" : "Sign-in required");
@@ -81,6 +83,7 @@ export function useWorkspace(onDenied: () => void) {
         if (!Array.isArray(state?.tasks) || !Array.isArray(state?.projects))
           throw Error();
         setData(state);
+        setAccessDenied(false);
         setError("");
       },
       () => setError("Could not refresh your workspace.")
@@ -101,5 +104,14 @@ export function useWorkspace(onDenied: () => void) {
     };
   }, [refresh]);
 
-  return { data, error, loading, today, refresh, refreshId, denied };
+  return {
+    data,
+    error,
+    loading,
+    today,
+    refresh,
+    refreshId,
+    denied,
+    accessDenied,
+  };
 }

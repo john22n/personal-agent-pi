@@ -81,6 +81,9 @@ func TestSharedRefreshAndIndependentRecovery(t *testing.T) {
 	}
 	wg.Wait()
 	first := read(t, b)
+	if reason := first.Leagues["nfl"].Observation.Reason; reason == nil || *reason != "server" || first.Leagues["nba"].Observation.At != now.UnixMilli() {
+		t.Fatal("upstream outcomes must be independent")
+	}
 	if first.Leagues["nfl"].Date != "2025-12-31" || first.LiveWindowMs != 90000 {
 		t.Fatalf("missing requested day or live window: %+v", first)
 	}
@@ -90,6 +93,9 @@ func TestSharedRefreshAndIndependentRecovery(t *testing.T) {
 	now = now.Add(30 * time.Second)
 	next := read(t, b)
 	n := next.Leagues["nba"]
+	if n.Observation.Reason == nil || *n.Observation.Reason != "invalid" || n.Observation.At != now.UnixMilli() || next.Leagues["nfl"].Observation.Reason != nil {
+		t.Fatal("a malformed 200 fails while an empty schedule succeeds")
+	}
 	if n.State != "stale" || !n.CheckedAt.Equal(*first.Leagues["nba"].CheckedAt) || next.Games[1].Live || next.Leagues["nfl"].State != "ok" || next.Leagues["nfl"].SourceAt != nil {
 		t.Fatalf("bad fallback: %+v", next)
 	}
@@ -99,13 +105,34 @@ func TestSharedRefreshAndIndependentRecovery(t *testing.T) {
 		t.Fatal("304 must recover without advancing source time")
 	}
 	now = now.Add(20 * time.Second)
-	expired := read(t, b).Games[1]
+	cached := read(t, b)
+	if cached.Leagues["nba"].Observation != fresh.Leagues["nba"].Observation || fresh.Leagues["nba"].Observation.Reason != nil || fresh.Leagues["nba"].Observation.At != now.Add(-20*time.Second).UnixMilli() {
+		t.Fatal("304 revalidation is an observation, a cache hit is not")
+	}
+	expired := cached.Games[1]
 	if expired.Live || calls.Load() != 6 || expired.SituationAt == nil || !expired.SituationAt.Equal(now.Add(-90*time.Second)) || *expired.Clock != 50 {
 		t.Fatal("badge must expire without polling or losing the last reported clock and timestamp")
 	}
 }
 
 var sampleDay = time.Date(2025, 12, 31, 0, 0, 0, 0, time.UTC)
+
+func TestProviderLimitCodes(t *testing.T) {
+	b := newBoard()
+	b.now, b.zone = func() time.Time { return sampleDay }, time.UTC
+	b.client = &http.Client{Transport: transport(func(r *http.Request) *http.Response {
+		if r.URL.Path == "/v1/nba/games" {
+			return reply(429, `{"code":"quota_exhausted","resets_at":"2025-12-31T00:00:00Z"}`)
+		}
+		return reply(429, `{"code":"rate_limited"}`)
+	})}
+	board := read(t, b)
+	for league, want := range map[string]failureReason{"nba": "quota", "nfl": "rate-limit"} {
+		if reason := board.Leagues[league].Observation.Reason; reason == nil || *reason != want {
+			t.Errorf("expected %s for %s", want, league)
+		}
+	}
+}
 
 func TestMidnightRefreshKeepsRunningGameAndHonorsBackoff(t *testing.T) {
 	now := sampleDay.Add(24*time.Hour - 5*time.Second)
@@ -130,6 +157,9 @@ func TestMidnightRefreshKeepsRunningGameAndHonorsBackoff(t *testing.T) {
 	}
 	now = now.Add(5 * time.Second)
 	result := read(t, b)
+	if reason := result.Leagues["nfl"].Observation.Reason; reason == nil || *reason != "rate-limit" {
+		t.Fatal("Retry-After alone is not proof of quota exhaustion")
+	}
 	if nflCalls != 1 || result.Leagues["nba"].Date != "2026-01-01" || len(result.Games) != 1 || result.Games[0].ID != "one" || !result.Games[0].Live || !result.Games[0].Updated.Equal(now) {
 		t.Fatalf("wrong midnight board: %+v", result)
 	}

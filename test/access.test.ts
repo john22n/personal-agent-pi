@@ -17,6 +17,7 @@ import {
 import { exportJWK, generateKeyPair, SignJWT, type JWTPayload } from "jose";
 import { authFromEnv } from "../src/access.ts";
 import { startRunner } from "../src/runner.ts";
+import type { HealthReport } from "../src/health.ts";
 import { startStorage } from "./backend.ts";
 import { stageAssets } from "./assets.ts";
 import { fixture } from "./chat-fixture.ts";
@@ -53,7 +54,8 @@ async function setup(
   t: TestContext,
   chatFetch?: typeof fetch,
   beforeOpen?: (t: TestContext) => void,
-  scoresSocket?: string
+  scoresSocket?: string,
+  storageFault?: () => Response | undefined
 ) {
   const db = await startStorage(":memory:", storageToken);
   let app: Awaited<ReturnType<typeof startRunner>> | undefined;
@@ -63,7 +65,8 @@ async function setup(
   });
   const send = globalThis.fetch;
   t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
-    if (url === db.url + "/v1/storage") return send(url, init);
+    if (url === db.url + "/v1/storage")
+      return storageFault?.() ?? send(url, init);
     assert.equal(String(url), browser.BROWSER_ISSUER + "/cdn-cgi/access/certs");
     return Response.json({ keys: [jwk] });
   });
@@ -131,6 +134,235 @@ const workspaceClient = (device: Awaited<ReturnType<typeof setup>>) =>
   ownerClient(device, "/workspace");
 const chatClient = (device: Awaited<ReturnType<typeof setup>>) =>
   ownerClient(device, "/chat");
+
+async function healthReader(device: Awaited<ReturnType<typeof setup>>) {
+  const send = device();
+  const owner = { [assertion]: await sign(), origin };
+  return async (): Promise<HealthReport> => {
+    const response = await send("/workspace?health", owner);
+    assert.equal(response.status, 200);
+    return JSON.parse(response.text);
+  };
+}
+
+test("health is an exact signed read and excludes polling, assets and client errors", async (t) => {
+  const device = await setup(t);
+  const send = device();
+  const owner = { [assertion]: await sign(), origin };
+  const read = await healthReader(device);
+  assert.equal((await send("/workspace?health", {})).status, 401);
+  assert.equal((await send("/workspace?health=1", owner)).status, 404);
+  assert.equal((await send("/workspace?health", owner, "{}")).status, 404);
+  await send("/", owner);
+  assert.equal((await send("/workspace", owner, "{}")).status, 400);
+  const empty = {
+    at: null,
+    successAt: null,
+    durationMs: null,
+    reason: null,
+    total: 0,
+    successes: 0,
+  };
+  const first = await read();
+  assert.deepEqual(first.services.app, empty);
+  assert.deepEqual(first.services.model, empty);
+  assert.equal((await send("/workspace", owner)).status, 200);
+  const {
+    now,
+    since,
+    services: { app },
+  } = await read();
+  assert.equal(app.total, 1);
+  assert.equal(app.successes, 1);
+  assert.equal(app.at, app.successAt);
+  assert.ok(app.at! >= since && app.at! <= now && app.durationMs! >= 0);
+});
+
+test("health counts storage attempts, not cached reads or reporting, through outage and recovery", async (t) => {
+  let attempts = 0,
+    models = 0;
+  let fault: Response | Error | undefined;
+  const device = await setup(
+    t,
+    async () => {
+      models++;
+      return fixture("hello");
+    },
+    undefined,
+    undefined,
+    () => {
+      attempts++;
+      if (fault instanceof Error) throw fault;
+      return fault;
+    }
+  );
+  const send = device();
+  const owner = { [assertion]: await sign(), origin };
+  const read = await healthReader(device);
+  const first = (await read()).services.storage;
+  assert.ok(attempts > 0);
+  assert.equal(first.successes, attempts);
+  await send("/skills", owner);
+  for (const [response, reason] of [
+    [new Response("private", { status: 503 }), "server"],
+    [new Response("private"), "invalid"],
+    [new Error("private"), "transport"],
+  ] as const) {
+    fault = response;
+    assert.equal((await send("/requests/example", owner)).status, 503);
+    const before = attempts;
+    const report = await read();
+    assert.equal(attempts, before);
+    assert.equal(report.services.storage.total, attempts);
+    assert.equal(report.services.storage.reason, reason);
+    assert.equal(report.services.storage.successAt, first.successAt);
+    assert.ok(!JSON.stringify(report).includes("private"));
+  }
+  fault = undefined;
+  assert.equal((await send("/requests/example", owner)).status, 404);
+  const last = (await read()).services.storage;
+  assert.equal(last.reason, null);
+  assert.equal(last.successes, first.successes + 1);
+  assert.equal(models, 0);
+});
+
+test("health counts hydrated owner documents as successful storage reads after restart", async (t) => {
+  const device = await setup(t);
+  const memory = await ownerClient(device, "/memory");
+  const item = { id: crypto.randomUUID(), text: "Example preference" };
+  await memory({
+    ...item,
+    commandId: crypto.randomUUID(),
+    action: "add",
+    revision: 0,
+  });
+  await device.restart();
+  const read = await healthReader(device);
+  const initial = (await read()).services.storage;
+  assert.deepEqual((await memory()).preferences, [item]);
+  const { storage } = (await read()).services;
+  assert.ok(storage.total > initial.total);
+  assert.equal(storage.successes, storage.total);
+  assert.equal(storage.reason, null);
+});
+
+async function modelReport(
+  t: TestContext,
+  device: Awaited<ReturnType<typeof setup>>
+) {
+  const chat = await chatClient(device);
+  const read = await healthReader(device);
+  await chat({ requestId: crypto.randomUUID(), text: "hello" });
+  await t.waitFor(async () =>
+    assert.equal((await read()).services.model.total, 1)
+  );
+  return read();
+}
+
+test("health distinguishes model transport, authentication and quota errors from rate limits", async (t) => {
+  for (const [status, code, reason] of [
+    [0, "", "transport"],
+    [401, "invalid_request_error", "auth"],
+    [429, "insufficient_quota", "quota"],
+    [429, "rate_limit_exceeded", "rate-limit"],
+  ] as const) {
+    await t.test(reason, async (t) => {
+      const device = await setup(t, async () => {
+        if (!status) throw Error("private");
+        return Response.json(
+          { error: { code, message: "private" } },
+          { status }
+        );
+      });
+      const report = await modelReport(t, device);
+      assert.equal(report.services.model.reason, reason);
+      assert.ok(!JSON.stringify(report).includes("private"));
+    });
+  }
+});
+
+test("health excludes durable pause time from model failures", async (t) => {
+  for (const kind of ["HTTP", "stream"]) {
+    await t.test(kind, async (t) => {
+      let elapsed = 0;
+      t.mock.method(performance, "now", () => elapsed);
+      const device = await setup(
+        t,
+        async () => {
+          elapsed = 17;
+          return kind === "HTTP"
+            ? new Response(null, { status: 401 })
+            : new Response(
+                'data: {"type":"error","code":"invalid_api_key"}\n\n',
+                {
+                  headers: { "content-type": "text/event-stream" },
+                }
+              );
+        },
+        undefined,
+        undefined,
+        () => {
+          if (elapsed) elapsed += 500;
+          return undefined;
+        }
+      );
+      const { model } = (await modelReport(t, device)).services;
+      assert.equal(model.reason, "auth");
+      assert.equal(model.durationMs, 17);
+    });
+  }
+});
+
+test("health needs meaningful model output, not usage or just a completion event", async (t) => {
+  const message = { type: "message", role: "assistant", id: "msg_1" };
+  const text = {
+    ...message,
+    content: [{ type: "output_text", text: "hello" }],
+  };
+  const refusal = {
+    ...message,
+    content: [{ type: "refusal", refusal: "I cannot help with that." }],
+  };
+  const reasoning = { type: "reasoning", id: "rs_1", summary: [] };
+  for (const [name, item, output, reason] of [
+    ["empty", text, [], "invalid"],
+    ["missing content", text, [message], "invalid"],
+    ["partial output", text, [text, { ...message, id: "msg_2" }], "invalid"],
+    [
+      "partial content",
+      text,
+      [{ ...text, content: [...text.content, { type: "refusal" }] }],
+      "invalid",
+    ],
+    ["reasoning alone", text, [reasoning], "invalid"],
+    ["reasoning and text", text, [reasoning, text], null],
+    ["refusal", refusal, [refusal], null],
+    ["valid without usage", text, [text], null],
+  ] as const) {
+    await t.test(name, async (t) => {
+      const device = await setup(t, async () => {
+        const events = [
+          { type: "response.created", response: { id: crypto.randomUUID() } },
+          { type: "response.output_item.done", output_index: 0, item },
+          {
+            type: "response.completed",
+            response: { status: "completed", output },
+          },
+        ];
+        return new Response(
+          events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""),
+          {
+            headers: { "content-type": "text/event-stream" },
+          }
+        );
+      });
+      const { model, app } = (await modelReport(t, device)).services;
+      assert.equal(model.reason, reason);
+      assert.equal(model.successAt, reason ? null : model.at);
+      assert.equal(app.reason, null);
+    });
+  }
+});
 
 test("Chat pins ordered skills per message, deduplicates selection, and never carries instructions into later runs", async (t) => {
   const payloads: string[] = [];
@@ -712,6 +944,8 @@ test("Chat reports partial totals after a second turn without a receipt, even af
   await t.waitFor(async () =>
     assert.equal((await chat()).runs[0].status, "waiting")
   );
+  const read = await healthReader(device);
+  assert.equal((await read()).services.model.successes, 1);
   await chat({ decisionId: (await chat()).runs[0].decision.id, allow: false });
   await t.waitFor(async () =>
     assert.equal((await chat()).runs[0].status, "completed")
@@ -1011,16 +1245,17 @@ test("Chat stops queued dispatches on quota failure and remembers the pause acro
   assert.equal((await save({ kind: "task", record: task })).revision, 1);
 });
 
-test("scores reach only the private socket after owner verification, even without Chat", async (t) => {
+test("scores reach only the private socket after owner verification and health tracks each league independently", async (t) => {
   const dir = await mkdtemp(`${tmpdir()}/scores-`);
   const socket = `${dir}/api`;
   let reads = 0;
+  let leagues: object | undefined;
   const server = createServer((req, res) => {
     reads++;
     assert.equal(req.url, "/scores");
     assert.equal(req.headers[assertion], undefined);
     assert.equal(req.headers.cookie, undefined);
-    res.end('{"games":[]}');
+    res.end(JSON.stringify({ games: [], leagues }));
   });
   t.after(async () => {
     if (server.listening) await server[Symbol.asyncDispose]();
@@ -1028,7 +1263,9 @@ test("scores reach only the private socket after owner verification, even withou
   });
   server.listen(socket);
   await once(server, "listening");
-  const send = (await setup(t, undefined, undefined, socket))();
+  const device = await setup(t, undefined, undefined, socket);
+  const send = device();
+  const read = await healthReader(device);
   const owner = { [assertion]: await sign(), origin, cookie: "private" };
   assert.equal((await send("/scores", {})).status, 401);
   assert.equal((await send("/scores", owner, "{}")).status, 404);
@@ -1037,8 +1274,37 @@ test("scores reach only the private socket after owner verification, even withou
   assert.deepEqual(JSON.parse((await send("/scores", owner)).text), {
     games: [],
   });
+  assert.equal((await read()).services.nba.at, null);
+  const at = Date.now();
+  const nba = { observation: { at, durationMs: 12, reason: null } };
+  leagues = {
+    nba,
+    nfl: { observation: { at, durationMs: 7, reason: "quota" } },
+  };
+  await send("/scores", owner);
+  await send("/scores", owner);
+  const first = (await read()).services;
+  assert.equal(first.nba.total, 1);
+  assert.equal(first.nfl.reason, "quota");
+  assert.equal(first.nfl.successAt, null);
+  leagues = {
+    nba: { observation: { at: at - 1, durationMs: 3, reason: "server" } },
+    nfl: { observation: { ...nba.observation, at: Date.now() } },
+  };
+  await send("/scores", owner);
+  leagues = {
+    nba: { observation: { at: Date.now(), durationMs: 3, reason: "private" } },
+  };
+  await send("/scores", owner);
   await server[Symbol.asyncDispose]();
   assert.equal((await send("/scores", owner)).status, 503);
+  const last = (await read()).services;
+  assert.deepEqual(last.nba, first.nba);
+  assert.equal(last.nfl.reason, null);
+  assert.equal(last.nfl.total, 2);
+  assert.equal(last.nfl.successes, 1);
+  assert.equal(last.app.reason, "server");
+  assert.equal(reads, 5);
 });
 
 test("Chat requires owner access, same-origin mutations and explicit activation", async (t) => {

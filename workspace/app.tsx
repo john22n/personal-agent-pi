@@ -31,6 +31,7 @@ import { MemoryPage } from "./memory.tsx";
 import { ScheduleBoard } from "./schedules.tsx";
 import { Scores } from "./scores.tsx";
 import { Metrics } from "./metrics.tsx";
+import { HealthPanel } from "./health.tsx";
 
 type Filter = Task["status"] | "all";
 const filters: [Filter, string][] = [
@@ -76,8 +77,16 @@ function App() {
     setEditing(undefined);
     setNotice("");
   }, []);
-  const { data, error, loading, today, refresh, refreshId, denied } =
-    useWorkspace(onDenied);
+  const {
+    data,
+    error,
+    loading,
+    today,
+    refresh,
+    refreshId,
+    denied,
+    accessDenied,
+  } = useWorkspace(onDenied);
 
   useEffect(() => {
     function navigate() {
@@ -233,6 +242,11 @@ function App() {
             denied={denied}
           />
         )}
+        {!accessDenied &&
+          (route.morePage === "#metrics" ||
+            (tab === "More" && !route.morePage && !data && error)) && (
+            <HealthPanel refreshId={refreshId} denied={denied} />
+          )}
         {data && tab !== "Chat" && !route.morePage && (
           <>
             <div className="heading">
@@ -288,7 +302,7 @@ function App() {
                 <a href="#metrics" className="panel memory-link">
                   <span>
                     Metrics
-                    <small>Work progress, scheduled jobs and AI usage</small>
+                    <small>Work progress, jobs, AI usage and API health</small>
                   </span>
                   <ChevronRight />
                 </a>

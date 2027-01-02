@@ -12,6 +12,10 @@ Each save carries a UUID `commandId`. Retry an uncertain save with the same ID a
 
 ## Metrics
 
+More → Metrics → API health reads `/api/workspace?health` every 30 seconds while open. The signed endpoint reads runner memory only. It never probes the model, sports providers or project links. Counts show successful requests out of observed requests, not uptime. They cover the current UTC hour and 167 preceding hours, limited to this runner’s lifetime. Restarting the runner clears the counters. The latest outcome and last success are separate from the counts. A cached scoreboard can show an older observation without adding a sample.
+
+NBA and NFL observations expire after 90 seconds, matching the live score window. Application, storage and model observations expire after 15 minutes to allow for gaps between interactions. A fresh success is Healthy. A fresh failure is Degraded while a previous success is still fresh, otherwise Unavailable. Older observations are Stale and missing observations are Unknown. If the browser loses contact, it marks the snapshot stale and continues aging it until the next successful read.
+
 More → Metrics compares today with the last seven calendar days, including today, in the viewing device’s time zone. Open and overdue totals include unassigned tasks and tasks in archived projects. Project fractions exclude cancelled tasks. Only tasks still complete count toward completions, on the date of their latest completion.
 
 The signed browser reads `/api/workspace?metrics=<IANA zone>` only on the Metrics view. The runner counts reminders and briefs by due time, not delivery time. It separates additional attempts from outcomes and shows all due, unresolved work. Cancelling, editing or replacing a pending brief preserves its consumed retries without recording a success or failure. The runner keeps the latest 256 such retry dates and reads up to 16 recent delivery history pages. It flags partial history when either limit may exclude relevant attempts.
