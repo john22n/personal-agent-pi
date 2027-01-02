@@ -56,6 +56,8 @@ Choose **Skills** or type `/` at the start of a word to select one or more guide
 
 Ask Chat to draft a message and specify the recipient. Pi can prepare a proposal with `drafts_propose` without holding up the next message. Review it inline or in Today → Drafts, which reads the same owner records from `GET /api/chat?drafts`. Saving a changed destination or message clears approval. Choose **Review version**, then **Approve for copy**. **Copy message** checks the approved version again and copies only its plain text. Paste it into your own app to send it. Discard removes the draft from Today, but does not erase earlier conversation history.
 
+The queue holds up to 32 drafts. At capacity Pi reuses the oldest discarded slot, never a pending or approved draft. Each change includes a UUID `commandId` and the draft ID and revision. A matching retry of one of the last 16 changes returns the current draft while it’s retained, without restoring an old approval.
+
 Only the signed owner can approve. No browser command, model tool or skill can dispatch a message. Tests use a separate simulated destination to check one-use approval, including a lost response after acceptance. An uncertain result stays unknown without a retry.
 
 Inference is off by default. Only an explicitly enabled browser runner (`CHAT_ENABLED=1` and a server-side `OPENAI_API_KEY`) can use GPT-5.4 mini through Pi's Responses adapter. Enabling it sends recent conversation content and tool results to OpenAI. The local tests substitute synthetic Responses events. No API key belongs in browser assets, storage, or logs. Background jobs are outside this interactive path and must use Workers AI.

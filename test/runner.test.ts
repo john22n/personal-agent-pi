@@ -33,6 +33,25 @@ async function draftSession(t: TestContext) {
   };
 }
 
+test('draft retries after reopen acknowledge the command without restoring old approval', async t => {
+  const open = await draftSession(t);
+  let session = await open();
+  const id = crypto.randomUUID();
+  await proposeDraft(session, 'owner', id, { title: 'Note', destination: 'Team', body: 'Hello' });
+  const approve = { commandId: crypto.randomUUID(), draft: { id, revision: 1, action: 'approve' } };
+  const approved = await changeDraft(session, 'owner', approve);
+  session = await open();
+  assert.deepEqual(await changeDraft(session, 'owner', approve), approved);
+  await assert.rejects(changeDraft(session, 'owner', { ...approve, commandId: crypto.randomUUID() }), { status: 409 });
+  const edit = { commandId: crypto.randomUUID(), draft: { id, revision: 2, action: 'edit', body: 'Changed' } };
+  const edited = await changeDraft(session, 'owner', edit);
+  session = await open();
+  assert.deepEqual(await changeDraft(session, 'owner', edit), edited);
+  assert.deepEqual(await changeDraft(session, 'owner', approve), edited);
+  await assert.rejects(changeDraft(session, 'owner', { ...edit, draft: { ...edit.draft, body: 'Changed ' } }), { status: 400 });
+  assert.deepEqual((await readDrafts(session, 'owner')).drafts, [edited]);
+});
+
 test('draft capacity rejects new proposals until the owner discards one', async t => {
   const open = await draftSession(t);
   const session = await open();
@@ -43,7 +62,7 @@ test('draft capacity rejects new proposals until the owner discards one', async 
   assert.equal(await proposeDraft(session, 'owner', ids[0], { ...args, body: 'different' }), false);
   const next = crypto.randomUUID();
   assert.equal(await proposeDraft(session, 'owner', next, args), false);
-  await changeDraft(session, 'owner', { draft: { id: ids[1], revision: 1, action: 'discard' } });
+  await changeDraft(session, 'owner', { commandId: crypto.randomUUID(), draft: { id: ids[1], revision: 1, action: 'discard' } });
   assert.ok(await proposeDraft(session, 'owner', next, args));
   const { drafts } = await readDrafts(await open(), 'owner');
   assert.deepEqual(drafts.map(draft => draft.id), [next, ...ids.slice(2).reverse(), ids[0]]);
@@ -55,20 +74,20 @@ test('only one exact approved test draft can reach the sink across restarts', as
   const owner = 'owner';
   const args = { title: 'Trip', destination: 'Team', body: 'Hello' };
   const id = crypto.randomUUID();
-  const approve = { draft: { id, revision: 1, action: 'approve' } };
+  const approve = { commandId: crypto.randomUUID(), draft: { id, revision: 1, action: 'approve' } };
   const received: Draft[] = [];
   const sink = async (draft: Draft) => { received.push(draft); return 'sent' as const; };
   await proposeDraft(session, owner, id, args, 'test');
   await assert.rejects(changeDraft(session, owner, approve), { status: 409 });
   await assert.rejects(changeDraft(session, 'other', approve, 'test'), { status: 409 });
   const original = await changeDraft(session, owner, approve, 'test');
-  await changeDraft(session, owner, { draft: { id, revision: 2, action: 'edit', body: 'Changed' } }, 'test');
-  await changeDraft(session, owner, { draft: { id, revision: 3, action: 'review' } }, 'test');
-  const approved = await changeDraft(session, owner, { draft: { id, revision: 4, action: 'approve' } }, 'test');
+  await changeDraft(session, owner, { commandId: crypto.randomUUID(), draft: { id, revision: 2, action: 'edit', body: 'Changed' } }, 'test');
+  await changeDraft(session, owner, { commandId: crypto.randomUUID(), draft: { id, revision: 3, action: 'review' } }, 'test');
+  const approved = await changeDraft(session, owner, { commandId: crypto.randomUUID(), draft: { id, revision: 4, action: 'approve' } }, 'test');
   session = await open();
   const manualId = crypto.randomUUID();
   await proposeDraft(session, owner, manualId, args);
-  const manual = await changeDraft(session, owner, { draft: { ...approve.draft, id: manualId } });
+  const manual = await changeDraft(session, owner, { commandId: crypto.randomUUID(), draft: { ...approve.draft, id: manualId } });
   for (const wrong of [manual, original, { ...approved, revision: 4 }, { ...approved, title: 'Other' },
     { ...approved, destination: 'Elsewhere' }, { ...approved, body: 'Hello' }, { ...approved, id: crypto.randomUUID() }]) {
     await assert.rejects(dispatchTestDraft(session, owner, wrong, sink), { status: 409 });
@@ -92,7 +111,7 @@ test('draft delivery stops on rejection, lost response, or restart after accepta
   for (const mode of ['rejected', 'lost', 'interrupted']) {
     const id = crypto.randomUUID();
     await proposeDraft(session, owner, id, { title: 'Note', destination: 'Team', body: 'Hello' }, 'test');
-    const input = { draft: { id, revision: 1, action: 'approve' } };
+    const input = { commandId: crypto.randomUUID(), draft: { id, revision: 1, action: 'approve' } };
     const approved = await changeDraft(session, owner, input, 'test');
     const accepted: string[] = [];
     const sink = async (draft: Draft) => {
@@ -107,7 +126,8 @@ test('draft delivery stops on rejection, lost response, or restart after accepta
     else assert.equal((await dispatch()).status, expected);
     session = await open();
     assert.equal((await readDrafts(session, owner, 'test')).drafts[0].status, expected);
-    await assert.rejects(changeDraft(session, owner, input, 'test'), { status: 409 });
+    assert.equal((await changeDraft(session, owner, input, 'test')).status, expected);
+    await assert.rejects(changeDraft(session, owner, { ...input, commandId: crypto.randomUUID() }, 'test'), { status: 409 });
     await assert.rejects(dispatch(), { status: 409 });
     assert.deepEqual(accepted, mode === 'rejected' ? [] : [id]);
   }

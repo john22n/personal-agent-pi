@@ -1,6 +1,8 @@
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
 import { defineDoc, type Harness } from '@earendil-works/pi-durable';
 import { compile, int, obj, oneOf, opt, str } from '@earendil-works/pi-schema';
+import { createHash } from 'node:crypto';
+import { type CommandReceipts, findReceipt, recordReceipt } from './command-receipts.ts';
 import { HttpError, uuidV4 } from './http.ts';
 
 export type Draft = {
@@ -54,7 +56,13 @@ export async function proposeDraft(harness: Harness, owner: string, id: string, 
   }, context);
 }
 
-const command = compile(obj({ draft: obj({
+const receipts = defineDoc<CommandReceipts<unknown>>({
+  kind: 'owner.drafts.receipts', version: 1, scope: 'session',
+  initial: () => ({ next: 0, entries: [] }),
+  checkpointWhen: (_, __, info) => info.deltasSinceBase >= 31,
+});
+
+const command = compile(obj({ commandId: str(), draft: obj({
   id: str(), revision: int(), action: oneOf(['edit', 'review', 'approve', 'discard']),
   destination: opt(str()), body: opt(str()),
 }) })).check;
@@ -66,15 +74,22 @@ function lookup(items: DraftRecord[], owner: string, connector: Connector, id: s
 }
 
 export function changeDraft(harness: Harness, owner: string, input: unknown, connector: Connector = 'manual') {
-  if (!command(input)) throw new HttpError(400);
+  if (!command(input) || !uuidV4.test(input.commandId)) throw new HttpError(400);
+  const { commandId } = input;
   const { id, revision, action, destination, body } = input.draft;
   if (!uuidV4.test(id) || !Number.isSafeInteger(revision) || revision < 1 ||
       (action === 'edit') !== (destination !== undefined || body !== undefined) ||
       (destination !== undefined && !valid(destination, 200)) ||
       (body !== undefined && !valid(body, 3000))) throw new HttpError(400);
+  const digest = createHash('sha256').update(JSON.stringify({
+    owner, connector, id, revision, action, destination, body,
+  })).digest('hex');
   return harness.commit(async tx => {
     const { items } = await tx.doc(records);
     const draft = lookup(items, owner, connector, id);
+    const recent = await tx.doc(receipts);
+    // Acknowledge the command with current state, never a superseded approval.
+    if (findReceipt(recent, commandId, digest)) return { ...draft };
     if (draft.revision !== revision || !['draft', 'awaiting-approval', 'approved'].includes(draft.status)) {
       throw new HttpError(409);
     }
@@ -87,6 +102,7 @@ export function changeDraft(harness: Harness, owner: string, input: unknown, con
     else if (action === 'approve' && draft.status === 'awaiting-approval') draft.status = 'approved';
     else throw new HttpError(409);
     draft.revision++;
+    recordReceipt(recent, { commandId, digest });
     return { ...draft };
   }, context);
 }

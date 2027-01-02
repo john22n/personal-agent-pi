@@ -120,7 +120,8 @@ async function ownerClient(
   const headers = { [assertion]: await sign(), origin };
   return async (input?: unknown, expected: number | "raw" = 200) => {
     const command =
-      path === "/workspace" && input && typeof input === "object"
+      input && typeof input === "object" &&
+      (path === "/workspace" || (path === "/chat" && "draft" in input))
         ? { commandId: crypto.randomUUID(), ...input }
         : input;
     const response = await send(path, headers, JSON.stringify(command));
@@ -194,7 +195,8 @@ test("Only the owner can review a draft revision for manual copy", async (t) => 
   assert.equal((await device()("/chat", { origin, [assertion]: other }, JSON.stringify({ draft }))).status, 401);
   assert.equal((await device()("/chat", { [assertion]: await sign() }, JSON.stringify({ draft }))).status, 403);
   await chat({ draft, requestId: crypto.randomUUID() }, 400);
-  const invalid = Buffer.from(JSON.stringify({ draft: { ...draft, action: "edit", body: "!" } }));
+  await chat({ draft, commandId: "invalid" }, 400);
+  const invalid = Buffer.from(JSON.stringify({ commandId: crypto.randomUUID(), draft: { ...draft, action: "edit", body: "!" } }));
   invalid[invalid.indexOf("!")] = 0xff;
   assert.equal((await device()("/chat", { origin, [assertion]: await sign() }, invalid)).status, 400);
   for (const change of [{ connector: "test" }, { body: "forged" }, { action: "send" },
@@ -203,9 +205,11 @@ test("Only the owner can review a draft revision for manual copy", async (t) => 
     await chat({ draft: { ...draft, ...change } }, 400);
   }
   const second = await chatClient(device);
-  const results = await Promise.all([chat({ draft }, "raw"), second({ draft }, "raw")]);
+  const commands = [chat, second].map(() => ({ commandId: crypto.randomUUID(), draft }));
+  const results = await Promise.all([chat(commands[0], "raw"), second(commands[1], "raw")]);
   assert.deepEqual(results.map(r => r.status).sort(), [200, 409]);
   await device.restart();
+  assert.equal((await chat(commands[results.findIndex(r => r.status === 200)])).status, "approved");
   await chat({ draft }, 409);
   assert.deepEqual((await list()).drafts, [{ ...args, id, status: "approved", revision: 2 }]);
   const edit = { id, revision: 2, action: "edit", destination: "New", body: "  👋\n" };
