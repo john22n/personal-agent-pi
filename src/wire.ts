@@ -23,7 +23,7 @@ export async function body(stream: AsyncIterable<Uint8Array>, limit: number) {
     chunks.push(chunk);
   }
   try {
-    return JSON.parse(Buffer.concat(chunks).toString());
+    return JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(Buffer.concat(chunks)));
   } catch {
     throw new HttpError(400);
   }

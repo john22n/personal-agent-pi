@@ -12,6 +12,7 @@ import type { Rule } from './schedule-types.ts';
 import { saveWorkspace, titleLimit, validTitle } from './workspace.ts';
 import { uuidV4 } from './http.ts';
 import { runSkills, type SkillCatalog } from './chat-skills.ts';
+import { draftParameters, draftTool, proposeDraft } from './drafts.ts';
 
 export const chat = defineDoc<{ conversationId?: ConversationId }>({
   kind: 'owner.chat', version: 1, scope: 'session', initial: () => ({}),
@@ -51,15 +52,15 @@ async function approval(api: ToolExecutionApi, ctx: Context, preview: (id: strin
   return { kind: 'approved', preview: checked, schedule: answer.value.schedule, next: answer.value.next } as const;
 }
 
-export function workspaceExtension(session: () => Harness, enabled: boolean, catalog?: SkillCatalog) {
-  async function permitted(api: ToolExecutionApi, ctx: Context, name: string) {
+export function workspaceExtension(session: () => Harness, enabled: boolean, catalog?: SkillCatalog, owner?: string) {
+  async function permitted(api: ToolExecutionApi, ctx: Context, name?: string) {
     if (!enabled || api.caller !== 'model' || (await api.snapshot(chat, ctx))?.conversationId !== api.conversationId) return false;
     try {
       const skills = await runSkills({
         conversationId: api.conversationId, snapshot: api.snapshot,
         entry: (id, ctx) => api.commit(tx => tx.entry(id), ctx),
       }, ctx, catalog);
-      return (name === 'managing-work' && !skills.length) || skills.some(skill => skill.name === name);
+      return !name || (name === 'managing-work' && !skills.length) || skills.some(skill => skill.name === name);
     } catch { return false; }
   }
   return defineExtension({
@@ -131,6 +132,18 @@ export function workspaceExtension(session: () => Harness, enabled: boolean, cat
           }) => ({ scheduleId, title, due, status, deliveredAt, late, missed, attempts, retryAt })),
         };
         return { output: [{ type: 'text', text: JSON.stringify(summary) }] };
+      },
+    }), defineTool({
+      name: draftTool, parameters: draftParameters, replay: 'safe', callers: ['model'],
+      description: 'Prepare a draft for owner review and manual copy. Cannot approve or send.',
+      async execute(args, api, ctx) {
+        if (owner && await permitted(api, ctx)) {
+          const id = await api.memo('draft', crypto.randomUUID(), ctx);
+          if (await proposeDraft(session(), owner, id, args)) {
+            return { details: id, output: [{ type: 'text', text: 'Draft prepared for review. Not sent.' }] };
+          }
+        }
+        return { isError: true, output: [{ type: 'text', text: 'Draft not saved. Check fields and available space.' }] };
       },
     })],
   });

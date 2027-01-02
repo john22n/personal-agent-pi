@@ -12,6 +12,7 @@ import { resolveTime } from './schedule-time.ts';
 import { HttpError, uuidV4 } from './http.ts';
 import { liveSkills, resolvePins, type SkillCatalog } from './chat-skills.ts';
 import { isSkillPin, type SkillPin } from './runtime-skills.ts';
+import { draftTool } from './drafts.ts';
 
 export type ChatRun = {
   requestId: string;
@@ -21,9 +22,10 @@ export type ChatRun = {
   answer?: string;
   error?: string;
   decision?: Preview;
+  draftIds?: string[];
   steps: ('Accepted' | 'Queued' | 'Running' | 'Task proposed' | 'Waiting for approval' | 'Task denied' |
     'Task created' | 'Schedule proposed' | 'Schedule denied' | 'Schedule saved' | 'Status checked' |
-    'Tool failed' | 'Completed' | 'Failed')[];
+    'Draft prepared' | 'Tool failed' | 'Completed' | 'Failed')[];
   usage?: { input: number; output: number; cost: number | null; partial: boolean };
   createdAt: number;
 };
@@ -49,6 +51,12 @@ function activity(run: ChatRun, entry: EntryRecord) {
       const schedule = message.toolName === scheduleTool;
       if (message.details === 'denied') run.steps.push(schedule ? 'Schedule denied' : 'Task denied');
       else if (message.isError) run.steps.push('Tool failed');
+      else if (message.toolName === draftTool) {
+        if (typeof message.details === 'string' && uuidV4.test(message.details)) {
+          (run.draftIds ??= []).push(message.details);
+          run.steps.push('Draft prepared');
+        }
+      }
       else if (message.toolName === statusTool) run.steps.push('Status checked');
       else run.steps.push(schedule ? 'Schedule saved' : 'Task created');
     }
@@ -145,7 +153,7 @@ export async function openChat(harness: Harness, storage: Storage, enabled: bool
       throw new Error('Unexpected Chat extension selection');
     }
     const agent = await conversation.agent(context);
-    const reviewed = [taskTool, scheduleTool, statusTool];
+    const reviewed = [taskTool, scheduleTool, statusTool, draftTool];
     if (agent.extensions.length !== 1 || agent.extensions[0] !== extension ||
         agent.tools.length !== reviewed.length || agent.tools.some((tool, i) =>
           tool.name !== reviewed[i] || tool !== extension.tools?.[i])) {
