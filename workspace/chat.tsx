@@ -6,6 +6,7 @@ import { messageLimit } from '../src/chat-limits.ts';
 import type { Rule } from '../src/schedule-types.ts';
 import { resolveTime } from '../src/schedule-time.ts';
 import { Preview, ScheduleEditor } from './schedule-editor.tsx';
+import { DraftCard, draftLabels, useDrafts } from './drafts.tsx';
 import './chat.css';
 
 const Answer = memo(function Answer({ text }: { text: string }) {
@@ -235,6 +236,7 @@ export function Chat(props: ChatProps) {
   const { composer, menu, canPick, openSearch, unavailable } = useSkillPicker(props, !!data?.enabled, blocked || !!pending, selection, setSelection);
   const history = useRef<HTMLDivElement>(null);
   const runs = data?.runs ?? [];
+  const drafts = useDrafts(props, visible ? runs.flatMap(run => run.draftIds ?? []).join(',') : '');
   const current = runs.find(active) ?? runs.at(-1);
   const busy = current && active(current);
   const usage = current?.usage;
@@ -245,13 +247,15 @@ export function Chat(props: ChatProps) {
     function revealLatest() {
       if (!pane?.clientHeight) return;
       const decision = pane.querySelector('.decision');
+      const latestDraft = pane.querySelector('article:last-child .draft-card');
       if (decision) decision.scrollIntoView({ block: 'nearest' });
+      else if (latestDraft && latestDraft.clientHeight + 32 > pane.clientHeight) latestDraft.scrollIntoView({ block: 'start' });
       else pane.scrollTop = pane.scrollHeight;
     }
     const observer = new ResizeObserver(revealLatest);
     observer.observe(pane);
     return () => observer.disconnect();
-  }, [visible, activity, pending, current?.requestId, current?.status]);
+  }, [visible, activity, pending, current?.requestId, current?.status, drafts.records?.length]);
 
   if (!visible) return null;
   const restoring = pending?.kind === 'restored';
@@ -272,6 +276,11 @@ export function Chat(props: ChatProps) {
           <div className="question">{!!run.skills?.length && <small>{run.skills.map(s => title(s.name)).join(' · ')}</small>}{run.text}</div>
           <div className="reply"><span className="pi-mark">π</span><div>
             {run.answer && <Answer text={run.answer}/>}
+            {run.draftIds?.map(id => {
+              const record = drafts.records?.find(row => row.id === id);
+              return record ? <DraftCard key={id} draft={record} board={drafts}/>
+                : <small key={id}>{drafts.failed || drafts.records ? 'Draft unavailable.' : 'Loading draft…'}</small>;
+            })}
             {run.steps.includes('Schedule saved') && <><a href="#today">View Today <ChevronRight/></a><a href="#schedules">Manage schedules <ChevronRight/></a></>}
             {run.status === 'failed' ? <><p role="alert">{run.error || 'Chat stopped before completing.'}</p><a href="#workspace">Open Workspace <ChevronRight/></a></>
             : run.decision?.schedule ? <ScheduleProposal key={run.decision.id} initial={run.decision.schedule} initialNext={run.decision.next} blocked={blocked} submit={submit}/>
@@ -286,6 +295,7 @@ export function Chat(props: ChatProps) {
         {message && !delivered && <div className="question">{!!message.skills.length && <small>{message.skills.map(title).join(' · ')}</small>}{message.text}</div>}
       </div>
       <div className="compose">
+        {drafts.error}
         {notice && <p role="alert">{notice}</p>}
         {message && notice && !blocked && !delivered && <button onClick={() => submit(message)}>Retry same request</button>}
         {delivered && draft ? <>
@@ -336,7 +346,11 @@ export function Chat(props: ChatProps) {
       {current ? <>
         <small>Request {current.requestId.slice(0, 8)} · {new Date(current.createdAt).toLocaleTimeString([], { hour:'numeric', minute:'2-digit' })}</small>
         {current.skills?.map(skill => <small key={skill.name}>{title(skill.name)} · v{skill.version}</small>)}
-        <ol>{current.steps.map((step, i) => <li key={i}>{step}</li>)}</ol>
+        <ol>{current.steps.map((step, i) => <li key={i}>{step === 'Completed' && current.draftIds?.length ? 'Reply completed' : step}</li>)}</ol>
+        {current.draftIds?.map(id => {
+          const row = drafts.records?.find(item => item.id === id);
+          return row && <small key={id}>{row.title} · {draftLabels[row.status]}</small>;
+        })}
         {current.error && <p role="alert">{current.error}</p>}
         {current.decision && <a href="#chat">Review in Chat <ChevronRight/></a>}
         <div className="usage"><strong>Usage</strong>

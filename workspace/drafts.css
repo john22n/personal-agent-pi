@@ -1,0 +1,84 @@
+.draft-card {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  padding: 20px;
+  min-width: 0;
+}
+.reply:has(.draft-card) > div {
+  flex: 1;
+}
+.reply .draft-card {
+  margin-top: 12px;
+}
+.draft-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px 12px;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 12px;
+  margin-bottom: 12px;
+}
+.draft-heading small {
+  color: var(--accent);
+  font-weight: 600;
+}
+.draft-to {
+  color: var(--muted);
+  font-size: 14px;
+}
+.draft-to b {
+  color: var(--text);
+  margin-left: 6px;
+  white-space: pre-wrap;
+}
+.draft-body {
+  white-space: pre-wrap;
+  font-size: 16px;
+  padding-block: 16px;
+}
+.draft-card .buttons {
+  margin: 0 0 6px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.draft-card .danger {
+  color: var(--alert);
+}
+.draft-card [role] {
+  margin: 10px 0 0;
+}
+.draft-queue {
+  display: grid;
+  grid-template-columns: 28% minmax(0, 1fr);
+  align-items: start;
+  gap: 20px;
+  margin-top: 12px;
+}
+.draft-queue > div:first-child {
+  max-height: 360px;
+  overflow: auto;
+}
+.draft-queue > div:first-child button {
+  width: 100%;
+  justify-content: start;
+  text-align: left;
+  padding: 12px;
+}
+@media (max-width: 740px) {
+  .draft-queue {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+  .draft-queue > div:first-child {
+    max-height: 155px;
+  }
+  .draft-card {
+    padding: 14px;
+  }
+  .reply:has(.draft-card) .pi-mark {
+    display: none;
+  }
+}

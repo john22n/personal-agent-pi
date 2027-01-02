@@ -27,6 +27,7 @@ import { useTheme } from "./use-theme.ts";
 import { localDateKey, useWorkspace } from "./use-workspace.ts";
 import "./workspace.css";
 import { Chat } from "./chat.tsx";
+import { DraftQueue } from "./drafts.tsx";
 import { MemoryPage } from "./memory.tsx";
 import { ScheduleBoard } from "./schedules.tsx";
 import { Scores } from "./scores.tsx";
@@ -274,6 +275,9 @@ function App() {
               )}
             </div>
             {notice && <p role="status">{notice}</p>}
+            {tab === "Today" && (
+              <DraftQueue refreshId={refreshId} denied={denied} />
+            )}
             {editing && (
               <Editor
                 initial={editing}
