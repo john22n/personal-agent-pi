@@ -314,31 +314,51 @@ test("health excludes durable pause time from model failures", async (t) => {
 });
 
 test("health needs meaningful model output, not usage or just a completion event", async (t) => {
-  for (const [name, output] of [
-    ["empty", []],
-    ["missing content", [{ type: "message", role: "assistant" }]],
-    ["valid without usage", undefined],
+  const message = { type: "message", role: "assistant", id: "msg_1" };
+  const text = {
+    ...message,
+    content: [{ type: "output_text", text: "hello" }],
+  };
+  const refusal = {
+    ...message,
+    content: [{ type: "refusal", refusal: "I cannot help with that." }],
+  };
+  const reasoning = { type: "reasoning", id: "rs_1", summary: [] };
+  for (const [name, item, output, reason] of [
+    ["empty", text, [], "invalid"],
+    ["missing content", text, [message], "invalid"],
+    ["partial output", text, [text, { ...message, id: "msg_2" }], "invalid"],
+    [
+      "partial content",
+      text,
+      [{ ...text, content: [...text.content, { type: "refusal" }] }],
+      "invalid",
+    ],
+    ["reasoning alone", text, [reasoning], "invalid"],
+    ["reasoning and text", text, [reasoning, text], null],
+    ["refusal", refusal, [refusal], null],
+    ["valid without usage", text, [text], null],
   ] as const) {
     await t.test(name, async (t) => {
       const device = await setup(t, async () => {
-        const reply = fixture("hello", "completed", null);
-        if (!output) return reply;
-        // Preserve the valid streamed item but replace the terminal output.
-        const body = (await reply.text()).split(
-          'data: {"type":"response.completed"'
-        )[0];
-        const terminal = {
-          type: "response.completed",
-          response: { status: "completed", output },
-        };
+        const events = [
+          { type: "response.created", response: { id: crypto.randomUUID() } },
+          { type: "response.output_item.done", output_index: 0, item },
+          {
+            type: "response.completed",
+            response: { status: "completed", output },
+          },
+        ];
         return new Response(
-          `${body}data: ${JSON.stringify(terminal)}\n\n`,
-          reply
+          events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""),
+          {
+            headers: { "content-type": "text/event-stream" },
+          }
         );
       });
       const { model, app } = (await modelReport(t, device)).services;
-      assert.equal(model.reason, output ? "invalid" : null);
-      assert.equal(model.successAt, output ? null : model.at);
+      assert.equal(model.reason, reason);
+      assert.equal(model.successAt, reason ? null : model.at);
       assert.equal(app.reason, null);
     });
   }

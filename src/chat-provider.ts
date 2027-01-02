@@ -159,8 +159,10 @@ function nonempty(text: unknown) {
   return typeof text === "string" && text.trim().length > 0;
 }
 
-function meaningfulOutput(item: unknown) {
+function validOutputItem(item: unknown): item is { type: string } {
   if (!item || typeof item !== "object" || !("type" in item)) return false;
+  if (item.type === "reasoning")
+    return "summary" in item && Array.isArray(item.summary);
   if (item.type === "function_call")
     return (
       "call_id" in item &&
@@ -174,8 +176,11 @@ function meaningfulOutput(item: unknown) {
     item.type === "message" &&
     "content" in item &&
     Array.isArray(item.content) &&
-    item.content.some(
-      (part) => part?.type === "output_text" && nonempty(part.text)
+    item.content.length > 0 &&
+    item.content.every(
+      (part) =>
+        (part?.type === "output_text" && nonempty(part.text)) ||
+        (part?.type === "refusal" && nonempty(part.refusal))
     )
   );
 }
@@ -312,7 +317,8 @@ export function chatProvider(
                   event.response?.status &&
                 !event.response?.error &&
                 Array.isArray(event.response?.output) &&
-                event.response.output.some(meaningfulOutput);
+                event.response.output.every(validOutputItem) &&
+                event.response.output.some((item) => item.type !== "reasoning");
               const raw = event.response?.usage;
               const cached = raw?.input_tokens_details?.cached_tokens ?? 0;
               input =
