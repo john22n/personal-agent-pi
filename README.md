@@ -10,6 +10,14 @@ Run `npm run build` to stage Chat, Today, Workspace and More in `public/` before
 
 Each save carries a UUID `commandId`. Retry an uncertain save with the same ID and payload. The Pi session keeps the last 16 successful workspace receipts atomically with the edits. A matching retry returns the original result, even after a restart. Reusing a retained ID with different input fails. After eviction, the record revision still prevents duplicate writes; refresh to reconcile a conflict.
 
+## Metrics
+
+More → Metrics compares today with the last seven calendar days, including today, in the viewing device’s time zone. Open and overdue totals include unassigned tasks and tasks in archived projects. Project fractions exclude cancelled tasks. Only tasks still complete count toward completions, on the date of their latest completion.
+
+The signed browser reads `/api/workspace?metrics=<IANA zone>` only on the Metrics view. The runner counts reminders and briefs by due time, not delivery time. It separates additional attempts from outcomes and shows all due, unresolved work. Cancelling, editing or replacing a pending brief preserves its consumed retries without recording a success or failure. The runner keeps the latest 256 such retry dates and reads up to 16 recent delivery history pages. It flags partial history when either limit may exclude relevant attempts.
+
+Chat records up to 512 dated dispatches alongside its spending reservations, without messages or credentials. Calls include tool follow-ups. Metrics counts reported input and output independently, including cached input. Missing or incomplete receipts leave costs unknown and keep the full spending reservation. Estimates use model prices, not reservation amounts. Earlier conversations have no dated receipts and may make the window incomplete. Refreshing Metrics does not invoke a model or query a billing service.
+
 ## In-app schedules
 
 Use Today → Schedule or More → Schedules to create, edit or cancel a reminder or daily brief. The signed owner can also select Managing schedules in Chat, edit a proposal and confirm it. Reviewing status shares recent schedule titles, timing and delivery state with OpenAI. Neither tool sends brief contents or feed preferences. The direct editor and scheduled deliveries use no model.
