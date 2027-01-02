@@ -127,7 +127,7 @@ func TestProviderLimitCodes(t *testing.T) {
 		return reply(429, `{"code":"rate_limited"}`)
 	})}
 	board := read(t, b)
-	for league, want := range map[string]string{"nba": "quota", "nfl": "rate-limit"} {
+	for league, want := range map[string]failureReason{"nba": "quota", "nfl": "rate-limit"} {
 		if reason := board.Leagues[league].Observation.Reason; reason == nil || *reason != want {
 			t.Errorf("expected %s for %s", want, league)
 		}

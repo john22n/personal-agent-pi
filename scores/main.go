@@ -20,10 +20,22 @@ import (
 
 const liveWindow = 90 * time.Second
 
+type failureReason string
+
+const (
+	reasonAuth      failureReason = "auth"
+	reasonQuota     failureReason = "quota"
+	reasonRateLimit failureReason = "rate-limit"
+	reasonTransport failureReason = "transport"
+	reasonServer    failureReason = "server"
+	reasonInvalid   failureReason = "invalid"
+	reasonRequest   failureReason = "request"
+)
+
 type observation struct {
-	At         int64   `json:"at"`
-	DurationMs int64   `json:"durationMs"`
-	Reason     *string `json:"reason"`
+	At         int64          `json:"at"`
+	DurationMs int64          `json:"durationMs"`
+	Reason     *failureReason `json:"reason"`
 }
 
 type snapshot struct {

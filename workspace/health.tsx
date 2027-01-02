@@ -21,6 +21,48 @@ const reasons: Record<Reason, string> = {
 type Service = keyof HealthReport["services"];
 const keys = Object.keys(services) as Service[];
 
+function validReport(report: HealthReport) {
+  if (!Number.isFinite(report?.now) || !Number.isFinite(report.since))
+    return false;
+  return keys.every((key) => {
+    const sample = report.services?.[key];
+    if (!sample) return false;
+    const { at, successAt, durationMs, reason, successes, total } = sample;
+    if (
+      !Number.isSafeInteger(total) ||
+      !Number.isSafeInteger(successes) ||
+      successes < 0 ||
+      successes > total ||
+      (successAt !== null &&
+        (!Number.isFinite(successAt) || at === null || successAt > at)) ||
+      (reason !== null && !Object.hasOwn(reasons, reason))
+    )
+      return false;
+    return at === null
+      ? durationMs === null && reason === null && total === 0
+      : Number.isFinite(at) &&
+          at <= report.now &&
+          Number.isFinite(durationMs) &&
+          (reason !== null || successAt === at);
+  });
+}
+
+function serviceStatus(
+  key: Service,
+  sample: HealthReport["services"][Service],
+  now: number,
+  unreachable: boolean
+) {
+  const { at, successAt, reason } = sample;
+  if (at === null) return "Unknown";
+  const windowMs = key === "nba" || key === "nfl" ? 90000 : 900000;
+  if (unreachable || now - at >= windowMs) return "Stale";
+  if (reason === null) return "Healthy";
+  return successAt !== null && now - successAt < windowMs
+    ? "Degraded"
+    : "Unavailable";
+}
+
 function age(ms: number) {
   const seconds = Math.floor(ms / 1000);
   if (seconds < 120) return `${seconds}s ago`;
@@ -55,32 +97,7 @@ export function HealthPanel({
         "/api/workspace?health",
         denied,
         (report) => {
-          if (
-            !Number.isFinite(report.now) ||
-            !Number.isFinite(report.since) ||
-            keys.some((key) => {
-              const { at, successAt, durationMs, reason, successes, total } =
-                report.services[key];
-              return (
-                !Number.isSafeInteger(total) ||
-                !Number.isSafeInteger(successes) ||
-                successes < 0 ||
-                successes > total ||
-                (successAt !== null &&
-                  (!Number.isFinite(successAt) ||
-                    at === null ||
-                    successAt > at)) ||
-                (reason !== null && !Object.hasOwn(reasons, reason)) ||
-                (at === null
-                  ? durationMs !== null || reason !== null || total !== 0
-                  : !Number.isFinite(at) ||
-                    at > report.now ||
-                    !Number.isFinite(durationMs) ||
-                    (reason === null && successAt !== at))
-              );
-            })
-          )
-            throw Error();
+          if (!validReport(report)) throw Error();
           const received = Date.now();
           setClock(received);
           setSnapshot({ report, received });
@@ -123,20 +140,11 @@ export function HealthPanel({
           </small>
           <dl>
             {keys.map((key) => {
+              const sample = snapshot.report.services[key];
               const { at, successAt, durationMs, total, successes, reason } =
-                snapshot.report.services[key];
+                sample;
               const now = snapshot.report.now + elapsed;
-              const windowMs = key === "nba" || key === "nfl" ? 90000 : 900000;
-              let status = "Unknown";
-              if (at !== null) {
-                if (unreachable || now - at >= windowMs) status = "Stale";
-                else if (reason === null) status = "Healthy";
-                else
-                  status =
-                    successAt !== null && now - successAt < windowMs
-                      ? "Degraded"
-                      : "Unavailable";
-              }
+              const status = serviceStatus(key, sample, now, unreachable);
               return (
                 <div key={key}>
                   <dt>{services[key]}</dt>

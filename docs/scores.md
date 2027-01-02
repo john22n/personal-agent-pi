@@ -39,7 +39,7 @@ includes the previous day so games in progress, at halftime, delayed, suspended
 or reported as ending today survive midnight. Filter by `league` without reordering.
 Favorites precede other teams; within each group live games come first, then
 start time (unknown last), league and game ID. `scheduleOrder` preserves that
-last tie-break sequence across local preference changes. Times are RFC 3339 instants.
+last tie-break sequence across local preference changes. Schedule timestamps are RFC 3339 instants.
 Use `scheduled_at` for tipoff or kickoff and `updated_at` for each score.
 Missing scores are null. `complete` and `closed` mean final. Keep delayed,
 suspended and postponed labels distinct. Only show Live when `live` is true,
@@ -49,8 +49,12 @@ Non-live situations carry a separate `situationAt` timestamp. Omit them if
 either reported score conflicts with the game's score.
 
 Each league reports the schedule `date`, the latest game update `sourceAt`
-(null for an empty board), and last successful validation `checkedAt`. An
-unchanged 304 advances only validation. Failure preserves the previous snapshot
+(null for an empty board), and last successful validation `checkedAt`.
+`observation.at` is the last upstream attempt's completion time in Unix epoch
+milliseconds. `durationMs` and `reason` (null on success) describe that attempt.
+A cache hit reuses the observation without advancing it. A conditional 304
+counts as a successful observation and advances `checkedAt`, not `sourceAt`.
+Failure preserves the previous snapshot
 as `stale` without live badges, or returns `unavailable` before first success.
 The in-memory cache resets on process restart. Poll only while visible, about
 every 30 seconds. Concurrent reads share each league's four-second fetch.

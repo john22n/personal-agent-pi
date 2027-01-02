@@ -246,6 +246,19 @@ test("health counts hydrated owner documents as successful storage reads after r
   assert.equal(storage.reason, null);
 });
 
+async function modelReport(
+  t: TestContext,
+  device: Awaited<ReturnType<typeof setup>>
+) {
+  const chat = await chatClient(device);
+  const read = await healthReader(device);
+  await chat({ requestId: crypto.randomUUID(), text: "hello" });
+  await t.waitFor(async () =>
+    assert.equal((await read()).services.model.total, 1)
+  );
+  return read();
+}
+
 test("health distinguishes model transport, authentication and quota errors from rate limits", async (t) => {
   for (const [status, code, reason] of [
     [0, "", "transport"],
@@ -261,38 +274,74 @@ test("health distinguishes model transport, authentication and quota errors from
           { status }
         );
       });
-      const chat = await chatClient(device);
-      const read = await healthReader(device);
-      await chat({ requestId: crypto.randomUUID(), text: "hello" });
-      await t.waitFor(async () =>
-        assert.equal((await read()).services.model.total, 1)
-      );
-      const report = await read();
+      const report = await modelReport(t, device);
       assert.equal(report.services.model.reason, reason);
       assert.ok(!JSON.stringify(report).includes("private"));
     });
   }
 });
 
-test("health rejects malformed HTTP 200 model responses even with a completion event", async (t) => {
-  const device = await setup(
-    t,
-    async () =>
-      new Response(
-        'data: {"type":"response.completed","response":{"status":"completed","output":[]}}\n\n',
-        { headers: { "content-type": "text/event-stream" } }
-      )
-  );
-  const read = await healthReader(device);
-  const chat = await chatClient(device);
-  await chat({ requestId: crypto.randomUUID(), text: "hello" });
-  await t.waitFor(async () =>
-    assert.equal((await read()).services.model.total, 1)
-  );
-  const { model, app } = (await read()).services;
-  assert.equal(model.reason, "invalid");
-  assert.equal(model.successAt, null);
-  assert.equal(app.reason, null);
+test("health excludes durable pause time from model failures", async (t) => {
+  for (const kind of ["HTTP", "stream"]) {
+    await t.test(kind, async (t) => {
+      let elapsed = 0;
+      t.mock.method(performance, "now", () => elapsed);
+      const device = await setup(
+        t,
+        async () => {
+          elapsed = 17;
+          return kind === "HTTP"
+            ? new Response(null, { status: 401 })
+            : new Response(
+                'data: {"type":"error","code":"invalid_api_key"}\n\n',
+                {
+                  headers: { "content-type": "text/event-stream" },
+                }
+              );
+        },
+        undefined,
+        undefined,
+        () => {
+          if (elapsed) elapsed += 500;
+          return undefined;
+        }
+      );
+      const { model } = (await modelReport(t, device)).services;
+      assert.equal(model.reason, "auth");
+      assert.equal(model.durationMs, 17);
+    });
+  }
+});
+
+test("health needs meaningful model output, not usage or just a completion event", async (t) => {
+  for (const [name, output] of [
+    ["empty", []],
+    ["missing content", [{ type: "message", role: "assistant" }]],
+    ["valid without usage", undefined],
+  ] as const) {
+    await t.test(name, async (t) => {
+      const device = await setup(t, async () => {
+        const reply = fixture("hello", "completed", null);
+        if (!output) return reply;
+        // Preserve the valid streamed item but replace the terminal output.
+        const body = (await reply.text()).split(
+          'data: {"type":"response.completed"'
+        )[0];
+        const terminal = {
+          type: "response.completed",
+          response: { status: "completed", output },
+        };
+        return new Response(
+          `${body}data: ${JSON.stringify(terminal)}\n\n`,
+          reply
+        );
+      });
+      const { model, app } = (await modelReport(t, device)).services;
+      assert.equal(model.reason, output ? "invalid" : null);
+      assert.equal(model.successAt, output ? null : model.at);
+      assert.equal(app.reason, null);
+    });
+  }
 });
 
 test("Chat pins ordered skills per message, deduplicates selection, and never carries instructions into later runs", async (t) => {
@@ -875,6 +924,8 @@ test("Chat reports partial totals after a second turn without a receipt, even af
   await t.waitFor(async () =>
     assert.equal((await chat()).runs[0].status, "waiting")
   );
+  const read = await healthReader(device);
+  assert.equal((await read()).services.model.successes, 1);
   await chat({ decisionId: (await chat()).runs[0].decision.id, allow: false });
   await t.waitFor(async () =>
     assert.equal((await chat()).runs[0].status, "completed")

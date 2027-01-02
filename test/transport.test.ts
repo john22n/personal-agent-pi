@@ -39,6 +39,23 @@ test('ID blocks survive owner rotation and a superseded runner cannot renew', as
   assert.ok(await replacement.mintId() > Math.max(...ids));
 });
 
+test('health rejects partial storage records without changing what reads return', async (t) => {
+  const health = new Health();
+  let value: unknown = 'fence';
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ value }));
+  const remote = await connect('http://localhost', 'token', undefined, health);
+  value = { id: 1 };
+  assert.deepEqual(await remote.submissionByRequest(id, 'example', context), value);
+  assert.equal(health.report().services.storage.reason, 'invalid');
+  value = { items: [{ id: 1 }] };
+  for (const scan of [remote.scanTasks, remote.scanEntries, remote.scanSubmissions]) {
+    assert.deepEqual(await scan({ conversationId: id }, 1, undefined, context), value);
+    assert.equal(health.report().services.storage.reason, 'invalid');
+  }
+  await remote.scanConversations({}, 1, undefined, context);
+  assert.equal(health.report().services.storage.reason, null);
+});
+
 test('health recognizes successful entry reads with a commit sequence', async (t) => {
   const token = crypto.randomUUID();
   const service = await startStorage(':memory:', token);

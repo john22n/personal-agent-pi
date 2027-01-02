@@ -155,6 +155,31 @@ function modelReason(code: unknown): Reason | undefined {
   }
 }
 
+function nonempty(text: unknown) {
+  return typeof text === "string" && text.trim().length > 0;
+}
+
+function meaningfulOutput(item: unknown) {
+  if (!item || typeof item !== "object" || !("type" in item)) return false;
+  if (item.type === "function_call")
+    return (
+      "call_id" in item &&
+      nonempty(item.call_id) &&
+      "name" in item &&
+      nonempty(item.name) &&
+      "arguments" in item &&
+      nonempty(item.arguments)
+    );
+  return (
+    item.type === "message" &&
+    "content" in item &&
+    Array.isArray(item.content) &&
+    item.content.some(
+      (part) => part?.type === "output_text" && nonempty(part.text)
+    )
+  );
+}
+
 // Named SSE errors and HTTP errors can be consumed by the SDK before Pi sees
 // the code. Inspect bounded frames inline, without teeing or draining the stream.
 function observeBody(response: Response, fail: (reason: Reason) => void) {
@@ -224,6 +249,7 @@ export function chatProvider(
       let failure = "Chat request failed.";
       let reserved = false;
       let start = 0;
+      let beforePause: { duration: number; at: number } | undefined;
       let outcome: Reason = "transport";
       let validResponse = false;
       const callId = crypto.randomUUID();
@@ -231,6 +257,7 @@ export function chatProvider(
       let validReceipt = false;
       let input: number | undefined, output: number | undefined;
       async function pause(reason: PauseReason) {
+        beforePause ??= { duration: performance.now() - start, at: Date.now() };
         streaming = false;
         failure = chatErrors[reason];
         await harness.commit(async (tx) => {
@@ -285,7 +312,7 @@ export function chatProvider(
                   event.response?.status &&
                 !event.response?.error &&
                 Array.isArray(event.response?.output) &&
-                event.response.output.length > 0;
+                event.response.output.some(meaningfulOutput);
               const raw = event.response?.usage;
               const cached = raw?.input_tokens_details?.cached_tokens ?? 0;
               input =
@@ -378,11 +405,19 @@ export function chatProvider(
           const success =
             event.type === "done" &&
             validResponse &&
-            event.message.content.length > 0;
+            event.message.content.some((part) =>
+              part.type === "text"
+                ? nonempty(part.text)
+                : part.type === "toolCall" &&
+                  nonempty(part.id) &&
+                  nonempty(part.name) &&
+                  !part.argumentsError
+            );
           health?.record(
             "model",
-            performance.now() - start,
-            success ? null : outcome
+            beforePause?.duration ?? performance.now() - start,
+            success ? null : outcome,
+            beforePause?.at
           );
         }
         if (event.type === "error") {
