@@ -88,7 +88,7 @@ async function setup(
     return async (
       path: string,
       headers: OutgoingHttpHeaders,
-      body?: string
+      body?: string | Buffer
     ) => {
       assert.ok(app);
       const req = request(app.url + path, {
@@ -114,13 +114,14 @@ async function setup(
 
 async function ownerClient(
   device: Awaited<ReturnType<typeof setup>>,
-  path: "/workspace" | "/chat" | "/memory" | "/schedules"
+  path: "/workspace" | "/chat" | "/chat?drafts" | "/memory" | "/schedules"
 ) {
   const send = device();
   const headers = { [assertion]: await sign(), origin };
   return async (input?: unknown, expected: number | "raw" = 200) => {
     const command =
-      path === "/workspace" && input && typeof input === "object"
+      input && typeof input === "object" &&
+      (path === "/workspace" || (path === "/chat" && "draft" in input))
         ? { commandId: crypto.randomUUID(), ...input }
         : input;
     const response = await send(path, headers, JSON.stringify(command));
@@ -134,6 +135,91 @@ const workspaceClient = (device: Awaited<ReturnType<typeof setup>>) =>
   ownerClient(device, "/workspace");
 const chatClient = (device: Awaited<ReturnType<typeof setup>>) =>
   ownerClient(device, "/chat");
+
+test("Chat links a draft without parking this or the next input", async (t) => {
+  const args = { title: "Trip", destination: "Team", body: "  See you soon!\n" };
+  const replies = [fixture({ tool: "drafts_propose", args }), fixture("Prepared"), fixture("Next")];
+  const device = await setup(t, async () => replies.shift()!);
+  const chat = await chatClient(device);
+  const list = await ownerClient(device, "/chat?drafts");
+  assert.equal((await device()("/chat?drafts", {})).status, 401);
+  const input = { requestId: crypto.randomUUID(), text: "Prepare a note" };
+  await chat(input);
+  await chat({ requestId: crypto.randomUUID(), text: "Another question" });
+  await t.waitFor(async () => assert.equal((await chat()).runs[1].answer, "Next"));
+  await device.restart();
+  await chat(input);
+  const { drafts } = await list();
+  assert.equal(drafts.length, 1);
+  const { id } = drafts[0];
+  assert.deepEqual(drafts[0], { ...args, id, revision: 1, status: "awaiting-approval" });
+  const { runs } = await chat();
+  assert.deepEqual(runs[0].draftIds, [id]);
+  assert.ok(runs[0].steps.includes("Draft prepared"));
+  assert.equal(runs[1].draftIds, undefined);
+});
+
+test("Chat rejects malformed drafts and model attempts to authorize delivery", async (t) => {
+  const args = { title: "Note", destination: "Team", body: "Hello" };
+  const attempts = [
+    { tool: "drafts_propose", args: { ...args, destination: "  " } },
+    { tool: "drafts_propose", args: { ...args, title: "a".repeat(101) } },
+    { tool: "drafts_propose", args: { ...args, connector: "test", action: "approve" } },
+    { tool: "drafts_approve", args },
+  ];
+  const replies = attempts.flatMap(call => [fixture(call), fixture("Stopped")]);
+  const device = await setup(t, async () => replies.shift()!);
+  const chat = await chatClient(device);
+  for (const [i, { tool }] of attempts.entries()) {
+    await chat({ requestId: crypto.randomUUID(), text: tool });
+    await t.waitFor(async () => assert.equal((await chat()).runs[i].answer, "Stopped"));
+    const run = (await chat()).runs[i];
+    assert.equal(run.draftIds, undefined);
+    assert.ok(run.steps.includes("Tool failed"));
+  }
+  const list = await ownerClient(device, "/chat?drafts");
+  assert.deepEqual(await list(), { drafts: [] });
+});
+
+test("Only the owner can review a draft revision for manual copy", async (t) => {
+  const args = { title: "Update", destination: "Team", body: "Hello" };
+  const replies = [fixture({ tool: "drafts_propose", args }), fixture("Ready")];
+  const device = await setup(t, async () => replies.shift()!);
+  const chat = await chatClient(device);
+  const list = await ownerClient(device, "/chat?drafts");
+  await chat({ requestId: crypto.randomUUID(), text: "Draft" });
+  await t.waitFor(async () => assert.equal((await chat()).runs[0].answer, "Ready"));
+  const [{ id }] = (await list()).drafts;
+  const draft = { id, revision: 1, action: "approve" };
+  const other = await sign({ email: "other@example.invalid" });
+  assert.equal((await device()("/chat", { origin, [assertion]: other }, JSON.stringify({ draft }))).status, 401);
+  assert.equal((await device()("/chat", { [assertion]: await sign() }, JSON.stringify({ draft }))).status, 403);
+  await chat({ draft, requestId: crypto.randomUUID() }, 400);
+  await chat({ draft, commandId: "invalid" }, 400);
+  const invalid = Buffer.from(JSON.stringify({ commandId: crypto.randomUUID(), draft: { ...draft, action: "edit", body: "!" } }));
+  invalid[invalid.indexOf("!")] = 0xff;
+  assert.equal((await device()("/chat", { origin, [assertion]: await sign() }, invalid)).status, 400);
+  for (const change of [{ connector: "test" }, { body: "forged" }, { action: "send" },
+    { action: "edit" }, { action: "edit", destination: " " }, { action: "edit", body: "\ud800" },
+    { action: "edit", body: "a".repeat(3001) }, { action: "edit", destination: "a".repeat(201) }]) {
+    await chat({ draft: { ...draft, ...change } }, 400);
+  }
+  const second = await chatClient(device);
+  const commands = [chat, second].map(() => ({ commandId: crypto.randomUUID(), draft }));
+  const results = await Promise.all([chat(commands[0], "raw"), second(commands[1], "raw")]);
+  assert.deepEqual(results.map(r => r.status).sort(), [200, 409]);
+  await device.restart();
+  assert.equal((await chat(commands[results.findIndex(r => r.status === 200)])).status, "approved");
+  await chat({ draft }, 409);
+  assert.deepEqual((await list()).drafts, [{ ...args, id, status: "approved", revision: 2 }]);
+  const edit = { id, revision: 2, action: "edit", destination: "New", body: "  👋\n" };
+  assert.deepEqual(await chat({ draft: edit }), { ...args, id, revision: 3, status: "draft", destination: "New", body: "  👋\n" });
+  await chat({ draft: { ...draft, revision: 3 } }, 409);
+  assert.equal((await chat({ draft: { id, revision: 3, action: "review" } })).status, "awaiting-approval");
+  assert.equal((await chat({ draft: { ...draft, revision: 4 } })).status, "approved");
+  assert.equal((await chat({ draft: { id, revision: 5, action: "discard" } })).status, "discarded");
+  await chat({ draft: { ...edit, revision: 6 } }, 409);
+});
 
 async function healthReader(device: Awaited<ReturnType<typeof setup>>) {
   const send = device();
@@ -1584,7 +1670,7 @@ test("Memory allows 100 preferences and still supports edit and forget at capaci
   });
 });
 
-test("Memory is unavailable in private bearer mode", async (t) => {
+test("Memory and drafts are unavailable in private bearer mode", async (t) => {
   const db = await startStorage(":memory:", storageToken);
   t.after(db.close);
   const apiToken = crypto.randomUUID();
@@ -1595,6 +1681,8 @@ test("Memory is unavailable in private bearer mode", async (t) => {
   t.after(app.close);
   const headers = { authorization: `Bearer ${apiToken}` };
   for (const method of ["GET", "POST"]) {
+    const path = method === "GET" ? "/chat?drafts" : "/chat";
+    assert.equal((await fetch(app.url + path, { method, headers })).status, 404);
     assert.equal(
       (await fetch(app.url + "/memory", { method, headers })).status,
       404

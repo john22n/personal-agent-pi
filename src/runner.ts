@@ -11,6 +11,8 @@ import {
   ROOT_CONVERSATION_ID,
 } from "@earendil-works/pi-durable";
 import { readFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { changeDraft, readDrafts } from "./drafts.ts";
 import { get, type IncomingMessage } from "node:http";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
@@ -47,12 +49,13 @@ async function openSession(
   token: string,
   owner: RunnerOwnership,
   health: Health,
+  draftOwner: string | undefined,
   chatConfig?: ChatConfig,
   skills?: SkillCatalog
 ) {
   let harness: Harness;
   const registry = createRegistry();
-  const extension = workspaceExtension(() => harness, !!chatConfig, skills);
+  const extension = workspaceExtension(() => harness, !!chatConfig, skills, draftOwner);
   registry.install(extension);
   // Approval gates live inside these exact tools, not in separately selectable hooks.
   for (const expected of extension.tools ?? []) {
@@ -142,6 +145,9 @@ export async function startRunner(
   scoresSocket?: string
 ) {
   const verify = createRunnerVerifier(settings, storageToken);
+  const draftOwner = settings.browser && createHash("sha256")
+    .update(JSON.stringify([settings.browser.issuer, settings.browser.email]))
+    .digest("hex");
   const health = new Health();
   let skills: SkillCatalog | undefined;
   if (settings.mode === "browser" && chatConfig) {
@@ -162,6 +168,7 @@ export async function startRunner(
       storageToken,
       owner,
       health,
+      draftOwner,
       settings.mode === "browser" ? chatConfig : undefined,
       skills
     );
@@ -325,6 +332,8 @@ export async function startRunner(
         );
       }
       if (isChat && req.method === "GET") return session.chat.read();
+      if (draftOwner && req.method === "GET" && req.url === "/chat?drafts")
+        return readDrafts(session.harness, draftOwner);
       if (isWorkspace && req.method === "GET") {
         return (
           (await session.harness.snapshot(workspace, context)) ??
@@ -366,7 +375,9 @@ export async function startRunner(
               ? saveMemory
               : saveWorkspace;
           const saved = isChat
-            ? await session.chat.submit(input)
+            ? draftOwner && input && typeof input === "object" && "draft" in input
+              ? await changeDraft(session.harness, draftOwner, input)
+              : await session.chat.submit(input)
             : await save(session.harness, input);
           failures = 0;
           return saved;
